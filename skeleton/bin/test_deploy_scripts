@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# Local tests for the deploy tooling — no SSH, no registry, no Docker.
+# Runs `kamal_deploy generate` against fixture env files in a TEMP COPY of the repo, so the
+# real apps/*/config/deploy.*.yml and .kamal/secrets.* are never touched.
+#
+#   bin/test_deploy_scripts            (CI runs this; see .github/workflows/ci.yml)
+
+set -eo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PASS=0
+fail() { echo "FAIL: $*" >&2; exit 1; }
+pass() { echo "ok   $*"; PASS=$((PASS + 1)); }
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+# --- 1. syntax --------------------------------------------------------------------------
+for f in "$ROOT"/bin/kamal_deploy "$ROOT"/bin/ops "$ROOT"/bin/dev "$ROOT"/bin/dev-stop "$ROOT"/bin/dev-docker \
+         "$ROOT"/bin/dev-logs "$ROOT"/bin/restart "$ROOT"/bin/provision_deploy_hosts "$ROOT"/bin/lib/*.sh; do
+    bash -n "$f" || fail "syntax: $f"
+done
+python3 -m py_compile "$ROOT/bin/lib/deploy_helpers.py" "$ROOT/bin/env-check" || fail "python syntax"
+pass "bash/python syntax"
+
+# --- 2. env parsing (1Password FIFO style input, PEMs, quoting) -------------------------
+PY="$ROOT/bin/lib/deploy_helpers.py"
+cat > "$TMP/fixture.env" <<'EOF'
+# comment
+PLAIN=hello
+WITH_COMMENT=value # trailing comment
+DOLLAR='pa$$word'
+QUOTED_PEM="-----BEGIN PRIVATE KEY-----
+line1
+-----END PRIVATE KEY-----"
+BARE_PEM=-----BEGIN CERTIFICATE-----
+abc
+-----END CERTIFICATE-----
+export EXPORTED=yes
+EOF
+python3 "$PY" parse-env "$TMP/fixture.env" "$TMP/out.sh" >/dev/null || fail "parse-env"
+(
+    # shellcheck disable=SC1091
+    source "$TMP/out.sh"
+    [ "$PLAIN" = hello ] || fail "PLAIN=$PLAIN"
+    [ "$WITH_COMMENT" = value ] || fail "inline comment: [$WITH_COMMENT]"
+    [ "$DOLLAR" = 'pa$$word' ] || fail "dollar: [$DOLLAR]"
+    [ "$QUOTED_PEM" = $'-----BEGIN PRIVATE KEY-----\nline1\n-----END PRIVATE KEY-----' ] || fail "quoted PEM: [$QUOTED_PEM]"
+    [ "$BARE_PEM" = $'-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----' ] || fail "bare PEM: [$BARE_PEM]"
+    [ "$EXPORTED" = yes ] || fail "export prefix"
+)
+mkfifo "$TMP/fifo.env"
+( printf 'FROM_FIFO=1\n' > "$TMP/fifo.env" ) &
+python3 "$PY" parse-env "$TMP/fifo.env" "$TMP/fifo.sh" >/dev/null || fail "FIFO parse"
+grep -q "FROM_FIFO=1" "$TMP/fifo.sh" || fail "FIFO content"
+wait
+pass "env parsing: comments, \$, quoted + bare PEM, export, FIFO"
+
+[ "$(V='pa$$word' python3 "$PY" dotenv V)" = "V='pa\$\$word'" ] || fail "dotenv single-quote"
+[ "$(V="it's" python3 "$PY" dotenv V)" = 'V="it'"'"'s"' ] || fail "dotenv double-quote fallback"
+[ "$(V='$x"' python3 "$PY" dotenv V)" = "V='\$x\"'" ] || fail "dotenv with dquote"
+pass "dotenv quoting keeps \$ literal"
+
+# --- 3. library helpers -----------------------------------------------------------------
+(
+    # shellcheck source=lib/common.sh
+    source "$ROOT/bin/lib/common.sh"
+    # shellcheck source=lib/host_provisioning.sh
+    source "$ROOT/bin/lib/host_provisioning.sh"
+    API_WORKER_ROLES="worker-light worker-heavy"
+    [ "$(api_roles)" = "web worker-light worker-heavy" ] || fail "api_roles: $(api_roles)"
+    [ "$(api_role_hosts_var worker-light)" = "API_WORKER_LIGHT_HOSTS" ] || fail "hosts var"
+    [ "$(worker_role_sidekiq_config worker-heavy)" = "config/sidekiq_worker_heavy.yml" ] || fail "sidekiq cfg"
+    API_WEB_HOSTS="app1.example.com"; API_WORKER_LIGHT_HOSTS="app1.example.com"
+    API_WORKER_HEAVY_HOSTS="heavy.example.com"; API_POSTGRES_HOST="db.example.com"; API_REDIS_HOST="db.example.com"
+    FRONTEND_WEB_HOSTS="web1.example.com, web2.example.com"
+    [ "$(host_roles_csv app1.example.com)" = "api,worker-light" ] || fail "roles app1: $(host_roles_csv app1.example.com)"
+    [ "$(host_roles_csv heavy.example.com)" = "worker-heavy" ] || fail "roles heavy"
+    [ "$(host_roles_csv web2.example.com)" = "frontend" ] || fail "roles web2"
+    [ "$(host_roles_csv db.example.com)" = "accessory" ] || fail "roles db"
+    [ "$(host_roles_csv nope.example.com)" = "unknown" ] || fail "roles unknown"
+    [ "$(dedupe_hosts "a,b" " a " "c")" = $'a\nb\nc' ] || fail "dedupe"
+    MULTI_SERVER_MODE=true
+    [ "$(get_resolved_hosts FRONTEND_WEB_HOSTS | wc -l | tr -d ' ')" = 2 ] || fail "resolved hosts"
+    validate_multi_server_vars 2>/dev/null || fail "multi-server vars should validate"
+    unset API_WORKER_HEAVY_HOSTS
+    validate_multi_server_vars 2>/dev/null && fail "missing worker host list must fail"
+    MULTI_SERVER_MODE=false; SERVER_HOST=solo.example.com
+    [ "$(get_resolved_hosts API_WORKER_HEAVY_HOSTS)" = solo.example.com ] || fail "single-server resolution"
+    journald_dropin_body | grep -q 'SystemMaxUse=200M' || fail "journald"
+    render_host_alloy_config | grep -q '4318' && fail "host alloy must not bind OTLP"
+    true
+)
+pass "roles, host resolution, provisioning snippets"
+
+# --- 4. CLI parsing ----------------------------------------------------------------------
+help="$("$ROOT/bin/kamal_deploy" help)"
+for word in deploy generate rollback prune provision-hosts cleanup "kamal prune all" --server; do
+    echo "$help" | grep -q -- "$word" || fail "help missing '$word'"
+done
+"$ROOT/bin/kamal_deploy" deploy staging extra-word >/dev/null 2>&1 && fail "stray positional must fail"
+"$ROOT/bin/kamal_deploy" deploy development >/dev/null 2>&1 && fail "development is not a deploy target"
+"$ROOT/bin/kamal_deploy" deploy staging --bogus >/dev/null 2>&1 && fail "unknown flag must fail"
+"$ROOT/bin/kamal_deploy" generate rollback staging >/dev/null 2>&1 && fail "two commands must fail"
+pass "CLI rejects stray args, local envs, unknown flags"
+
+# --- 5. generate against fixtures in a temp copy -----------------------------------------
+command -v envsubst >/dev/null 2>&1 || { echo "skip generate tests: envsubst missing (brew install gettext)"; echo "$PASS passed"; exit 0; }
+W="$TMP/repo"
+mkdir -p "$W/apps/api/config" "$W/apps/web/config" "$W/config"
+cp -R "$ROOT/bin" "$W/bin"
+cp -R "$ROOT/config/deploy" "$W/config/deploy"
+cp "$ROOT/apps/api/config/deploy.yml.template" "$W/apps/api/config/"
+cp "$ROOT/apps/web/config/deploy.yml.template" "$W/apps/web/config/"
+cat > "$W/.env.ci" <<'EOF'
+FRONTEND_DOMAIN=example.test
+API_DOMAIN=api.example.test
+REGISTRY_NAMESPACE=acme
+KAMAL_REGISTRY_TOKEN=registry-token-value-123
+POSTGRES_PASSWORD=p@ss$word/with:special
+RAILS_MASTER_KEY=0123456789abcdef0123456789abcdef
+JWT_SECRET_KEY=jwt-secret-value-should-not-leak
+SMTP_USERNAME=mailer@example.test
+SMTP_FROM=mailer@example.test
+SSL_MODE=letsencrypt
+EOF
+# Use a brand this project allows (BRANDS in project.env), else any slug.
+TEST_BRAND="$(. "$W/config/deploy/project.env"; echo "${BRANDS:-acme}" | tr ', ' '\n\n' | grep -v '^$' | head -1)"
+cp "$W/.env.ci" "$W/.env.${TEST_BRAND}.ci"
+cat >> "$W/.env.${TEST_BRAND}.ci" <<EOF
+SSL_MODE=cloudflare_origin
+WILDCARD_SUBDOMAINS=true
+CLOUDFLARE_CERTIFICATE_PEM="-----BEGIN CERTIFICATE-----
+certbody
+-----END CERTIFICATE-----"
+CLOUDFLARE_PRIVATE_KEY_PEM="-----BEGIN PRIVATE KEY-----
+keybody
+-----END PRIVATE KEY-----"
+API_WEB_HOSTS=app1.example.test,app2.example.test
+$(for r in $(. "$W/config/deploy/project.env" 2>/dev/null; echo "${API_WORKER_ROLES:-}"); do echo "API_$(echo "$r" | tr '[:lower:]-' '[:upper:]_')_HOSTS=worker.example.test"; done)
+API_POSTGRES_HOST=db.example.test
+API_REDIS_HOST=db.example.test
+FRONTEND_WEB_HOSTS=web1.example.test
+EOF
+
+NO_COLOR=1 "$W/bin/kamal_deploy" generate ci --server solo.example.test > "$TMP/gen1.log" 2>&1 || { cat "$TMP/gen1.log"; fail "generate (single-server)"; }
+API_YML="$W/apps/api/config/deploy.ci.yml"; WEB_YML="$W/apps/web/config/deploy.ci.yml"
+API_SEC="$W/apps/api/.kamal/secrets.ci"; WEB_SEC="$W/apps/web/.kamal/secrets.ci"
+for f in "$API_YML" "$WEB_YML" "$API_SEC" "$WEB_SEC"; do [ -f "$f" ] || fail "missing $f"; done
+if command -v ruby >/dev/null 2>&1; then
+    ruby -ryaml -e 'ARGV.each { |f| YAML.safe_load(File.read(f), aliases: true) }' "$API_YML" "$WEB_YML" || fail "generated YAML does not parse"
+fi
+grep -nE '^[^#]*__[A-Z_]+__' "$API_YML" "$WEB_YML" && fail "unreplaced placeholder"
+grep -qE '^[[:space:]]+DATABASE_URL:' "$API_YML" && fail "DATABASE_URL in clear env"
+grep -q 'jwt-secret-value-should-not-leak' "$API_YML" "$WEB_YML" && fail "secret leaked into YAML"
+grep -q 'registry-token-value-123' "$API_YML" "$WEB_YML" && fail "registry token leaked into YAML"
+grep -q "^DATABASE_URL='postgresql://postgres:p%40ss%24word%2Fwith%3Aspecial@api-postgres:5432/" "$API_SEC" || { cat "$API_SEC"; fail "DATABASE_URL encoding/quoting"; }
+grep -q "^POSTGRES_PASSWORD='p@ss\$word/with:special'" "$API_SEC" || fail "POSTGRES_PASSWORD quoting"
+grep -q "^KAMAL_REGISTRY_PASSWORD='registry-token-value-123'" "$WEB_SEC" || fail "web registry secret"
+[ "$(stat -f %Lp "$API_SEC" 2>/dev/null || stat -c %a "$API_SEC")" = 600 ] || fail "secrets file mode"
+grep -q 'ssl: true' "$API_YML" || fail "letsencrypt ssl block"
+grep -q '127.0.0.1:5432:5432' "$API_YML" || fail "single-server postgres must bind loopback"
+grep -q 'NEXT_PUBLIC_API_URL: "https://api.example.test"' "$WEB_YML" || fail "web build arg default"
+grep -q 'image: acme/' "$API_YML" || fail "image namespace"
+[ "$(cat "$W/apps/api/config/deploy.yml")" = "service: api" ] || fail "minimal base deploy.yml"
+# Unset optional values must be absent (not ""), and env.secret must match the secrets file.
+grep -q 'SECRET_KEY_BASE' "$API_YML" "$API_SEC" && fail "empty SECRET_KEY_BASE must not be delivered"
+grep -q 'S3_BUCKET' "$API_YML" && fail "empty clear vars must not be delivered"
+if command -v ruby >/dev/null 2>&1; then
+    ruby -ryaml -e '
+      listed = YAML.safe_load(File.read(ARGV[0], encoding: "UTF-8"))["env"]["secret"]
+      present = File.readlines(ARGV[1], encoding: "UTF-8").grep(/\A[A-Z_]+=/).map { |l| l.split("=", 2).first }
+      missing = listed - present
+      abort("env.secret not in secrets file: #{missing}") unless missing.empty?' "$API_YML" "$API_SEC" || fail "secret list mismatch"
+fi
+pass "generate single-server: YAML parses, no leaks, dotenv quoting, loopback accessories, no empty vars"
+
+NO_COLOR=1 "$W/bin/kamal_deploy" generate ci -b "$TEST_BRAND" > "$TMP/gen2.log" 2>&1 || { cat "$TMP/gen2.log"; fail "generate (multi-server, brand)"; }
+grep -q 'app2.example.test' "$API_YML" || fail "multi-server web hosts"
+grep -q '"5432:5432"' "$API_YML" || fail "multi-server postgres bind"
+grep -q '@db.example.test:5432/' "$API_SEC" || fail "multi-server DATABASE_URL host"
+grep -q 'certificate_pem: CLOUDFLARE_CERTIFICATE_PEM' "$WEB_YML" || fail "cloudflare ssl block"
+grep -q '"\*.example.test"' "$WEB_YML" || fail "wildcard proxy host"
+grep -q 'certbody' "$API_SEC" || fail "PEM in secrets"
+grep -q 'certbody' "$API_YML" "$WEB_YML" && fail "PEM leaked into YAML"
+pass "generate multi-server + brand: host lists, public binds, wildcard, PEMs only in secrets"
+
+NO_COLOR=1 "$W/bin/kamal_deploy" generate ci >/dev/null 2>&1 && fail "single brandless env without --server or host lists must fail"
+pass "refuses to guess a target without --server"
+
+if command -v kamal >/dev/null 2>&1; then
+    ( cd "$W" && git init -q && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init ) || true
+    for app in api web; do
+        ( cd "$W/apps/$app" && kamal config -c config/deploy.yml -d ci > "$TMP/kamal-$app.log" 2>&1 ) \
+            || { cat "$TMP/kamal-$app.log"; fail "kamal rejected generated $app config"; }
+    done
+    pass "kamal config validates generated api + web configs"
+fi
+
+echo ""
+echo "All ${PASS} deploy tooling checks passed."

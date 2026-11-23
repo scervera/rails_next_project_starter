@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Full stack in Docker using the PRODUCTION Dockerfiles (catches image problems before deploy).
+#   bin/dev-docker            build + start (web :DOCKER_DEV_WEB_PORT, api :DOCKER_DEV_API_PORT)
+#   bin/dev-docker down       stop and remove containers (volumes kept)
+#   bin/dev-docker logs [svc] follow logs
+#   bin/dev-docker reset      down + delete volumes (DATA LOSS, local only)
+set -eo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+cd "$REPO_ROOT"
+load_project_config
+require_cmd docker
+
+export DOCKER_DEV_API_PORT="${DOCKER_DEV_API_PORT:-9081}" DOCKER_DEV_WEB_PORT="${DOCKER_DEV_WEB_PORT:-9080}"
+compose() { docker compose --profile app "$@"; }
+
+case "${1:-up}" in
+    up)
+        [ -f apps/api/config/master.key ] || die "apps/api/config/master.key missing (needed for RAILS_MASTER_KEY)"
+        RAILS_MASTER_KEY="$(cat apps/api/config/master.key)" compose up --build -d
+        ok "Web http://localhost:${DOCKER_DEV_WEB_PORT}  API http://localhost:${DOCKER_DEV_API_PORT}/health"
+        echo "   Logs: bin/dev-docker logs    Stop: bin/dev-docker down"
+        ;;
+    down) compose down ;;
+    logs) shift; compose logs -f --tail 100 "$@" ;;
+    reset)
+        read -r -p "Delete local docker volumes for ${APP_NAME}? (y/N): " a
+        case "$a" in [Yy]*) compose down -v ;; *) echo "cancelled" ;; esac ;;
+    *) sed -n '2,6p' "$0" | sed 's/^# //'; exit 1 ;;
+esac

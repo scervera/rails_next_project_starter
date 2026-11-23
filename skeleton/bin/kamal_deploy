@@ -1,0 +1,1033 @@
+#!/usr/bin/env bash
+# Kamal orchestration for a Rails API (apps/api) + Next.js web (apps/web) monorepo.
+#
+# Project-agnostic. Reads:
+#   config/deploy/project.env     project identity (names, images, worker roles, images)
+#   config/deploy/env.manifest    every env var and where it goes (api/web, secret/clear/public)
+#   .env.<env> | .env.<brand>.<env> | --env-file   values (1Password FIFO mounts supported)
+# Renders:
+#   apps/{api,web}/config/deploy.<env>.yml   from deploy.yml.template (gitignored)
+#   apps/{api,web}/.kamal/secrets.<env>      (gitignored, chmod 600)
+#
+# Run `bin/kamal_deploy help` for usage.
+
+set -eo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+# shellcheck source=lib/host_provisioning.sh
+source "${SCRIPT_DIR}/lib/host_provisioning.sh"
+
+cd "$REPO_ROOT"
+
+usage() {
+    cat <<'EOF'
+Usage: bin/kamal_deploy <command> <environment> [options]
+
+Commands
+  deploy <env>             Generate configs, preflight SSH, build + push images, deploy.
+  generate <env>           Render Kamal YAML + secrets only (no SSH, no deploy).
+  preflight <env>          Check SSH reachability and running containers on every host.
+  rollback <env>           Roll back to the version recorded before the last deploy.
+      --version <v>          Roll back to a specific retained version.
+      --list                 List versions retained on ALL hosts/roles and pick one.
+  prune <env>              Native `kamal prune all` (keeps RETAIN_CONTAINERS; never touches data).
+  provision-hosts <env>    Host OS setup: kamal server bootstrap, journald caps, optional host Alloy.
+      --check | --force      Inspect only, or reapply the current provision version.
+  cleanup <env>            DESTRUCTIVE: `kamal remove` app, proxy and accessories (DATA LOSS).
+      --nuclear              Also uninstall Docker on every host.
+  help                     Show this help.
+
+Target selection
+  --server <host>          Single-server mode: every role on <host>. Required unless the env
+                           file defines all multi-server host lists (API_WEB_HOSTS,
+                           API_<WORKER_ROLE>_HOSTS, API_POSTGRES_HOST, API_REDIS_HOST,
+                           FRONTEND_WEB_HOSTS).
+  -b, --brand <slug>       Use .env.<brand>.<env>.
+  --env-file <path>        Use an explicit env file (wins over --brand).
+
+Deploy options
+  --api | --web            Only the API (and accessories) or only the web app.
+  --skip-build             Reuse an image already in the registry (KAMAL_SKIP_BUILD_VERSION or
+                           the currently running version).
+  --skip-accessories       Do not boot/check Postgres and Redis.
+  --prune                  Run native `kamal prune all` before deploying.
+  --force-unlock           Release a held Kamal deploy lock without prompting.
+  -y, --yes                Skip confirmation prompts (CI). Production otherwise asks you to
+                           type the environment name.
+
+Legacy aliases (Iglesium-style) still work:
+  -g <env>  = generate      --dev -p <env> = deploy      --rollback <env> = rollback
+  --provision-hosts <env>   --maintenance-cleanup <env> = cleanup     api|web = --api|--web
+
+Examples
+  bin/kamal_deploy deploy staging --server staging.example.com
+  bin/kamal_deploy deploy production -b acme --api --server app1.example.com
+  bin/kamal_deploy deploy production                      # multi-server from env file
+  bin/kamal_deploy generate production --server app1.example.com
+  bin/kamal_deploy rollback production --list
+  bin/kamal_deploy provision-hosts production --check --server app1.example.com
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+
+COMMAND=""
+DEPLOY_ENVIRONMENT="${DEPLOY_ENVIRONMENT:-}"
+BRAND="${BRAND:-}"
+ENV_FILE_OVERRIDE=""
+OVERRIDE_SERVER_HOST=""
+DEPLOY_API=true
+DEPLOY_WEB=true
+SKIP_BUILD=false
+SKIP_ACCESSORIES=false
+ASSUME_YES=false
+RUN_PRUNE=false
+FORCE_UNLOCK=false
+ROLLBACK_VERSION=""
+ROLLBACK_LIST=false
+PROVISION_CHECK=false
+PROVISION_FORCE=false
+MAINTENANCE_NUCLEAR=false
+
+set_command() {
+    if [ -n "$COMMAND" ] && [ "$COMMAND" != "$1" ]; then
+        die "conflicting commands: '$COMMAND' and '$1'"
+    fi
+    COMMAND="$1"
+}
+
+parse_args() {
+    local env_from_cli=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            deploy|generate|preflight|rollback|prune|provision-hosts|cleanup) set_command "$1" ;;
+            help|-h|--help) usage; exit 0 ;;
+            # Legacy aliases
+            -g) set_command generate ;;
+            --dev|-dev) set_command deploy ;;
+            -p) ;;  # preset mode is the only mode now
+            --rollback) set_command rollback ;;
+            --provision-hosts) set_command provision-hosts ;;
+            --maintenance-cleanup) set_command cleanup ;;
+            # Service selection
+            --api|-api|api) DEPLOY_API=true; DEPLOY_WEB=false ;;
+            --web|-web|web) DEPLOY_API=false; DEPLOY_WEB=true ;;
+            # Values
+            -b|--brand) [ -n "${2:-}" ] || die "$1 requires a value"; BRAND="$2"; shift ;;
+            --brand=*) BRAND="${1#*=}" ;;
+            --env-file) [ -n "${2:-}" ] || die "--env-file requires a path"; ENV_FILE_OVERRIDE="$2"; shift ;;
+            --env-file=*) ENV_FILE_OVERRIDE="${1#*=}" ;;
+            --server|--host) [ -n "${2:-}" ] || die "$1 requires a hostname"; OVERRIDE_SERVER_HOST="$2"; shift ;;
+            --server=*|--host=*) OVERRIDE_SERVER_HOST="${1#*=}" ;;
+            --version) [ -n "${2:-}" ] || die "--version requires a value"; ROLLBACK_VERSION="$2"; shift ;;
+            --version=*) ROLLBACK_VERSION="${1#*=}" ;;
+            # Flags
+            --skip-build) SKIP_BUILD=true ;;
+            --skip-accessories) SKIP_ACCESSORIES=true ;;
+            --prune) RUN_PRUNE=true ;;
+            --force-unlock) FORCE_UNLOCK=true ;;
+            -y|--yes) ASSUME_YES=true ;;
+            --list) ROLLBACK_LIST=true ;;
+            --check) PROVISION_CHECK=true ;;
+            --force) PROVISION_FORCE=true ;;
+            --nuclear) MAINTENANCE_NUCLEAR=true ;;
+            -*) die "unknown option: $1 (see bin/kamal_deploy help)" ;;
+            *)
+                # Exactly one positional: the environment. Stray words fail fast so a typo
+                # can never silently widen what gets deployed.
+                [ -z "$env_from_cli" ] || die "unexpected argument '$1' (environment already set to '$env_from_cli')"
+                env_from_cli="$1"
+                ;;
+        esac
+        shift
+    done
+    [ -n "$env_from_cli" ] && DEPLOY_ENVIRONMENT="$env_from_cli"
+    [ -n "$COMMAND" ] || { usage; exit 1; }
+    [ -n "$DEPLOY_ENVIRONMENT" ] || die "environment is required (e.g. bin/kamal_deploy $COMMAND staging)"
+    case "$DEPLOY_ENVIRONMENT" in
+        *[!a-z0-9-]*) die "environment '$DEPLOY_ENVIRONMENT' must be lowercase letters, digits or '-'" ;;
+        development|test) die "'$DEPLOY_ENVIRONMENT' is a local environment; Kamal destinations are e.g. staging/production" ;;
+    esac
+    export DEPLOY_ENVIRONMENT
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Loading configuration
+# ---------------------------------------------------------------------------
+
+MANIFEST_API_SECRET=()
+MANIFEST_API_CLEAR=()
+MANIFEST_WEB_PUBLIC=()
+MANIFEST_WEB_CLEAR=()
+MANIFEST_WEB_SECRET=()
+MANIFEST_REQUIRED=()
+
+load_manifest() {
+    [ -f "$ENV_MANIFEST_FILE" ] || die "Missing config/deploy/env.manifest"
+    local name targets required default target rows
+    rows=$(py_helper manifest "$ENV_MANIFEST_FILE") || die "invalid config/deploy/env.manifest"
+    while IFS=$'\t' read -r name targets required default; do
+        [ -z "$name" ] && continue
+        for target in $(echo "$targets" | tr ',' ' '); do
+            case "$target" in
+                api:secret) MANIFEST_API_SECRET+=("$name") ;;
+                api:clear) MANIFEST_API_CLEAR+=("$name") ;;
+                web:public) MANIFEST_WEB_PUBLIC+=("$name") ;;
+                web:clear) MANIFEST_WEB_CLEAR+=("$name") ;;
+                web:secret) MANIFEST_WEB_SECRET+=("$name") ;;
+            esac
+        done
+        if [ "$required" = "1" ]; then MANIFEST_REQUIRED+=("$name"); fi
+    done <<< "$rows"
+    return 0
+}
+
+load_deploy_env() {
+    load_project_config
+    validate_brand "$BRAND"
+    ENV_FILE="$(resolve_env_file "$DEPLOY_ENVIRONMENT" "$BRAND" "$ENV_FILE_OVERRIDE")"
+    if ! env_file_is_loadable "$ENV_FILE"; then
+        echo -e "${RED}❌ Env file not found: ${ENV_FILE#"$REPO_ROOT"/}${NC}" >&2
+        if [ -e "$ENV_FILE" ]; then
+            echo "   Path exists but is neither a file nor a 1Password named pipe ($(file -b "$ENV_FILE" 2>/dev/null))." >&2
+        else
+            echo "   Create it from the committed template:" >&2
+            echo "     cp env.${DEPLOY_ENVIRONMENT}.example ${ENV_FILE#"$REPO_ROOT"/}   (or env.production.example)" >&2
+            echo "   1Password users: mount it as a Local .env destination and keep 1Password running." >&2
+        fi
+        exit 1
+    fi
+    info "📄 Loading ${ENV_FILE#"$REPO_ROOT"/}"
+    local cli_env="$DEPLOY_ENVIRONMENT"
+    source_env_file "$ENV_FILE"
+    if [ -n "${DEPLOY_ENVIRONMENT:-}" ] && [ "$DEPLOY_ENVIRONMENT" != "$cli_env" ]; then
+        warn "Ignoring DEPLOY_ENVIRONMENT=${DEPLOY_ENVIRONMENT} inside the env file; the CLI says '${cli_env}'."
+    fi
+    export DEPLOY_ENVIRONMENT="$cli_env"
+
+    export SSH_USER="${SSH_USER:-root}"
+    export SSH_PORT="${SSH_PORT:-22}"
+    export BUILD_ARCH="${BUILD_ARCH:-amd64}"
+    export RETAIN_CONTAINERS="${RETAIN_CONTAINERS:-3}"
+    export REGISTRY_SERVER="${REGISTRY_SERVER:-docker.io}"
+    export REGISTRY_USERNAME="${REGISTRY_USERNAME:-${REGISTRY_NAMESPACE:-}}"
+    export DATABASE_NAME="${DATABASE_NAME:-${APP_DB_PREFIX}_${DEPLOY_ENVIRONMENT}}"
+    export SSL_MODE="${SSL_MODE:-cloudflare_origin}"
+    export WILDCARD_SUBDOMAINS="${WILDCARD_SUBDOMAINS:-false}"
+    export KAMAL_REGISTRY_PASSWORD="${KAMAL_REGISTRY_PASSWORD:-${KAMAL_REGISTRY_TOKEN:-}}"
+
+    if [ "$SSL_MODE" = "cloudflare_origin" ] && { [ -z "${CLOUDFLARE_CERTIFICATE_PEM:-}" ] || [ -z "${CLOUDFLARE_PRIVATE_KEY_PEM:-}" ]; }; then
+        if [ -s "${REPO_ROOT}/ssl-cert.pem" ] && [ -s "${REPO_ROOT}/ssl-key.pem" ]; then
+            CLOUDFLARE_CERTIFICATE_PEM="$(cat "${REPO_ROOT}/ssl-cert.pem")"
+            CLOUDFLARE_PRIVATE_KEY_PEM="$(cat "${REPO_ROOT}/ssl-key.pem")"
+            info "   Using Cloudflare origin certificate from ssl-cert.pem / ssl-key.pem"
+        fi
+    fi
+    export CLOUDFLARE_CERTIFICATE_PEM="${CLOUDFLARE_CERTIFICATE_PEM:-}"
+    export CLOUDFLARE_PRIVATE_KEY_PEM="${CLOUDFLARE_PRIVATE_KEY_PEM:-}"
+
+    # Never invent a master key: a random one cannot decrypt config/credentials.yml.enc.
+    if [ -z "${RAILS_MASTER_KEY:-}" ] && [ -f "${REPO_ROOT}/apps/api/config/master.key" ]; then
+        RAILS_MASTER_KEY="$(tr -d '\n' < "${REPO_ROOT}/apps/api/config/master.key")"
+    fi
+    export RAILS_MASTER_KEY="${RAILS_MASTER_KEY:-}"
+    return 0
+}
+
+warn_single_server() {
+    warn "Single-server mode: API, $(echo "${API_WORKER_ROLES:-no}" | wc -w | tr -d ' ') worker role(s), web, Postgres and Redis all run on ${SERVER_HOST}."
+    echo "   Size the host for everything at once (8 vCPU / 16 GB is a sane production floor)." >&2
+}
+
+resolve_mode() {
+    if [ -n "$OVERRIDE_SERVER_HOST" ]; then
+        export SERVER_HOST="$OVERRIDE_SERVER_HOST"
+        export MULTI_SERVER_MODE=false
+        info "🔧 Single-server mode: ${SERVER_HOST} (--server)"
+        warn_single_server
+        return 0
+    fi
+    if ! validate_multi_server_vars; then
+        [ -n "${SERVER_HOST:-}" ] && echo "   For single-server, pass it explicitly: --server ${SERVER_HOST}" >&2
+        exit 1
+    fi
+    export MULTI_SERVER_MODE=true
+    unset SERVER_HOST
+    info "🔧 Multi-server mode: host lists from ${ENV_FILE#"$REPO_ROOT"/}"
+    return 0
+}
+
+compute_derived() {
+    local pg_host redis_host
+    if [ "${MULTI_SERVER_MODE}" = "true" ]; then
+        pg_host="$(first_host_from_csv "$API_POSTGRES_HOST")"
+        redis_host="$(first_host_from_csv "$API_REDIS_HOST")"
+    else
+        # Kamal accessory containers are reachable by name on the shared kamal network.
+        pg_host="${API_SERVICE}-postgres"
+        redis_host="${API_SERVICE}-redis"
+    fi
+    export DATABASE_HOST="$pg_host"
+    export REDIS_HOSTNAME="$redis_host"
+    # DATABASE_URL embeds POSTGRES_PASSWORD: it is only ever written to .kamal/secrets.<env>.
+    export DATABASE_URL="postgresql://postgres:$(uri_encode "${POSTGRES_PASSWORD:-}")@${pg_host}:5432/${DATABASE_NAME}"
+    export REDIS_URL="redis://${redis_host}:6379/0"
+    export API_URL="${API_URL:-https://${API_DOMAIN:-}}"
+    export FRONTEND_URL="${FRONTEND_URL:-https://${FRONTEND_DOMAIN:-}}"
+    export GENERATION_DATE
+    GENERATION_DATE="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+
+    # Manifest defaults (may reference ${API_DOMAIN}, ${DEPLOY_ENVIRONMENT}, ...).
+    local defaults
+    defaults="$(py_helper manifest-defaults "$ENV_MANIFEST_FILE")" || die "could not apply manifest defaults"
+    eval "$defaults"
+    return 0
+}
+
+validate_config() {
+    local missing="" var
+    local -a core=(FRONTEND_DOMAIN API_DOMAIN REGISTRY_NAMESPACE KAMAL_REGISTRY_PASSWORD POSTGRES_PASSWORD RAILS_MASTER_KEY)
+    case "$SSL_MODE" in
+        cloudflare_origin) core+=(CLOUDFLARE_CERTIFICATE_PEM CLOUDFLARE_PRIVATE_KEY_PEM) ;;
+        letsencrypt|none) ;;
+        *) die "SSL_MODE must be cloudflare_origin, letsencrypt or none (got '$SSL_MODE')" ;;
+    esac
+    if [ "$WILDCARD_SUBDOMAINS" = "true" ] && [ "$SSL_MODE" = "letsencrypt" ]; then
+        die "WILDCARD_SUBDOMAINS=true needs a wildcard certificate (SSL_MODE=cloudflare_origin); Let's Encrypt via kamal-proxy cannot issue wildcards."
+    fi
+    for var in "${core[@]}" "${MANIFEST_REQUIRED[@]}"; do
+        [ -n "${!var:-}" ] || missing="${missing}  - ${var}\n"
+    done
+    if [ -n "$missing" ]; then
+        echo -e "${RED}❌ Missing required values in ${ENV_FILE#"$REPO_ROOT"/}:${NC}" >&2
+        echo -e "$missing" >&2
+        [ -z "${RAILS_MASTER_KEY:-}" ] && echo "   RAILS_MASTER_KEY: set it in the env file or keep apps/api/config/master.key locally." >&2
+        exit 1
+    fi
+    # Secret-looking names declared as clear text end up in generated YAML and `docker inspect`.
+    for var in "${MANIFEST_API_CLEAR[@]}" "${MANIFEST_WEB_CLEAR[@]}" "${MANIFEST_WEB_PUBLIC[@]}"; do
+        case "$var" in
+            *PASSWORD*|*SECRET*|*_TOKEN|*PRIVATE_KEY*|DATABASE_URL)
+                warn "$var looks secret but is declared clear/public in env.manifest" ;;
+        esac
+    done
+    return 0
+}
+
+prepare() {
+    load_deploy_env
+    load_manifest
+    resolve_mode
+    compute_derived
+    validate_config
+}
+
+# ---------------------------------------------------------------------------
+# Config generation
+# ---------------------------------------------------------------------------
+
+TEMPLATE_VARS='${GENERATION_DATE} ${DEPLOY_ENVIRONMENT} ${APP_NAME} ${APP_SLUG} ${API_SERVICE} ${WEB_SERVICE} ${API_IMAGE_NAME} ${WEB_IMAGE_NAME} ${REGISTRY_SERVER} ${REGISTRY_NAMESPACE} ${REGISTRY_USERNAME} ${RETAIN_CONTAINERS} ${SSH_USER} ${SSH_PORT} ${BUILD_ARCH} ${API_DOMAIN} ${FRONTEND_DOMAIN} ${DATABASE_NAME} ${POSTGRES_IMAGE} ${REDIS_IMAGE}'
+
+# Replace a line containing only PLACEHOLDER with the contents of FILE (BSD/GNU sed compatible).
+replace_block() {
+    local target="$1" placeholder="$2" block_file="$3"
+    sed -e "/${placeholder}/r ${block_file}" -e "/${placeholder}/d" "$target" > "${target}.tmp"
+    mv "${target}.tmp" "$target"
+}
+
+write_ssh_keys_block() {
+    local out="$1" key any=0
+    local -a items=()
+    : > "$out"
+    [ -n "${SSH_KEY_PATH:-}" ] && IFS=',' read -r -a items <<< "$SSH_KEY_PATH"
+    for key in "${items[@]}"; do
+        key="$(echo "$key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        key="${key/#\~/$HOME}"
+        if [ -f "$key" ]; then
+            [ "$any" = 0 ] && echo "  keys:" >> "$out"
+            py_helper yaml-list 4 "$key" >> "$out"
+            any=1
+        fi
+    done
+    [ "$any" = 1 ] && echo "  keys_only: true" >> "$out"
+    return 0
+}
+
+write_proxy_ssl_block() {
+    local out="$1"
+    case "$SSL_MODE" in
+        cloudflare_origin)
+            printf '  ssl:\n    certificate_pem: CLOUDFLARE_CERTIFICATE_PEM\n    private_key_pem: CLOUDFLARE_PRIVATE_KEY_PEM\n' > "$out" ;;
+        letsencrypt) printf '  ssl: true\n' > "$out" ;;
+        none) : > "$out" ;;
+    esac
+}
+
+write_api_servers_block() {
+    local out="$1" role var cmd wait_db
+    local -a hosts
+    wait_db="until pg_isready -h ${DATABASE_HOST} -p 5432 -U postgres -q; do echo 'Waiting for database...'; sleep 2; done"
+    echo "servers:" > "$out"
+    for role in $(api_roles); do
+        var="$(api_role_hosts_var "$role")"
+        hosts=()
+        while IFS= read -r h; do [ -n "$h" ] && hosts+=("$h"); done < <(get_resolved_hosts "$var")
+        [ ${#hosts[@]} -gt 0 ] || die "no hosts resolved for API role '$role' ($var)"
+        if [ "$role" = "web" ]; then
+            # Only the web role migrates; Rails migration advisory locks make concurrent
+            # migrators fail rather than wait, which crash-loops workers.
+            cmd="${wait_db} && bin/rails db:prepare && exec bin/rails server -b 0.0.0.0 -p 3000"
+        else
+            cmd="${wait_db} && exec bundle exec sidekiq -C $(worker_role_sidekiq_config "$role")"
+        fi
+        {
+            echo "  ${role}:"
+            echo "    hosts:"
+            py_helper yaml-list 6 "${hosts[@]}"
+            echo "    cmd: $(py_helper yaml-scalar "bash -lc \"${cmd}\"")"
+            if [ "$role" != "web" ]; then echo "    proxy: false"; fi
+        } >> "$out"
+    done
+}
+
+# Print only the names whose value is non-empty. Empty values are NOT delivered: an empty
+# string defeats `ENV.fetch("X", default)` and e.g. an empty SECRET_KEY_BASE overrides
+# credentials and stops Rails from booting. Unset in the env file == absent in the container.
+non_empty_vars() {
+    local v
+    for v in "$@"; do
+        if [ -n "${!v:-}" ]; then echo "$v"; fi
+    done
+    return 0
+}
+
+write_api_env_block() {
+    local out="$1"
+    local -a secrets clear
+    secrets=($(non_empty_vars "${MANIFEST_API_SECRET[@]}"))
+    clear=($(non_empty_vars "${MANIFEST_API_CLEAR[@]}"))
+    {
+        echo "env:"
+        if [ ${#secrets[@]} -gt 0 ]; then
+            echo "  secret:"
+            printf '    - %s\n' "${secrets[@]}"
+        fi
+        if [ ${#clear[@]} -gt 0 ]; then
+            echo "  clear:"
+            py_helper yaml-env-map 4 "${clear[@]}"
+        fi
+    } > "$out"
+}
+
+write_web_env_block() {
+    local out="$1"
+    local -a secrets clear
+    export NODE_ENV=production PORT=80 HOSTNAME=0.0.0.0
+    secrets=($(non_empty_vars "${MANIFEST_WEB_SECRET[@]}"))
+    clear=($(non_empty_vars "${MANIFEST_WEB_PUBLIC[@]}" "${MANIFEST_WEB_CLEAR[@]}"))
+    {
+        echo "env:"
+        echo "  clear:"
+        py_helper yaml-env-map 4 NODE_ENV PORT HOSTNAME "${clear[@]}"
+        if [ ${#secrets[@]} -gt 0 ]; then
+            echo "  secret:"
+            printf '    - %s\n' "${secrets[@]}"
+        fi
+    } > "$out"
+}
+
+write_web_build_args_block() {
+    local out="$1"
+    local -a args
+    args=($(non_empty_vars "${MANIFEST_WEB_PUBLIC[@]}"))
+    : > "$out"
+    if [ ${#args[@]} -gt 0 ]; then
+        echo "  args:" > "$out"
+        py_helper yaml-env-map 4 "${args[@]}" >> "$out"
+    fi
+}
+
+write_secrets_file() {
+    local out="$1"; shift
+    local tmp names
+    names="$(printf '%s\n' "$@" | awk 'NF && !seen[$0]++')"
+    tmp="$(dirname "$out")/.secrets.tmp.$$"
+    (
+        umask 077
+        {
+            echo "# Kamal secrets for ${DEPLOY_ENVIRONMENT} - generated by bin/kamal_deploy on ${GENERATION_DATE}."
+            echo "# Gitignored. Regenerate instead of editing. Values are dotenv-quoted (single quotes = literal)."
+            # shellcheck disable=SC2086
+            py_helper dotenv $names
+        } > "$tmp"
+    )
+    chmod 600 "$tmp"
+    mv "$tmp" "$out"
+}
+
+render_template() {
+    local template="$1" out="$2"
+    [ -f "$template" ] || die "template not found: ${template#"$REPO_ROOT"/}"
+    envsubst "$TEMPLATE_VARS" < "$template" > "$out"
+}
+
+assert_no_leaks() {
+    local yaml="$1"; shift
+    if grep -qE '^[[:space:]]+DATABASE_URL:' "$yaml"; then
+        die "DATABASE_URL appeared in ${yaml#"$REPO_ROOT"/} - it must stay in env.secret only"
+    fi
+    # Values that are ALSO declared clear (e.g. SMTP_USERNAME == SMTP_FROM) are not leaks.
+    py_helper leak-check "$yaml" "$@" -- "${MANIFEST_API_CLEAR[@]}" "${MANIFEST_WEB_CLEAR[@]}" "${MANIFEST_WEB_PUBLIC[@]}" || die "refusing to keep ${yaml#"$REPO_ROOT"/}: a secret value was rendered into it (check env.manifest targets)"
+}
+
+generate_configs() {
+    require_cmd envsubst "Install gettext (brew install gettext)."
+    info ""
+    info "🔧 Generating Kamal configuration for '${DEPLOY_ENVIRONMENT}'"
+    local tmpdir all_secrets
+    tmpdir="$(mktemp -d)"
+
+    write_ssh_keys_block "$tmpdir/ssh_keys"
+    write_proxy_ssl_block "$tmpdir/proxy_ssl"
+    all_secrets="KAMAL_REGISTRY_PASSWORD POSTGRES_PASSWORD DATABASE_URL CLOUDFLARE_CERTIFICATE_PEM CLOUDFLARE_PRIVATE_KEY_PEM ${MANIFEST_API_SECRET[*]} ${MANIFEST_WEB_SECRET[*]}"
+
+    if [ "$DEPLOY_API" = "true" ]; then
+        local api_out="apps/api/config/deploy.${DEPLOY_ENVIRONMENT}.yml" pg_host redis_host pg_bind redis_bind
+        mkdir -p apps/api/config apps/api/.kamal
+        [ -f "$api_out" ] && cp "$api_out" "${api_out}.bak"
+        render_template apps/api/config/deploy.yml.template "$api_out"
+        write_api_servers_block "$tmpdir/api_servers"
+        write_api_env_block "$tmpdir/api_env"
+        replace_block "$api_out" __SSH_KEYS_YAML__ "$tmpdir/ssh_keys"
+        replace_block "$api_out" __API_SERVERS_YAML__ "$tmpdir/api_servers"
+        replace_block "$api_out" __PROXY_SSL_YAML__ "$tmpdir/proxy_ssl"
+        replace_block "$api_out" __API_ENV_YAML__ "$tmpdir/api_env"
+        if [ "$MULTI_SERVER_MODE" = "true" ]; then
+            pg_host="$(first_host_from_csv "$API_POSTGRES_HOST")"
+            redis_host="$(first_host_from_csv "$API_REDIS_HOST")"
+            # Reachable from other hosts: restrict with a firewall / private network (see docs).
+            pg_bind="5432:5432"; redis_bind="6379:6379"
+        else
+            pg_host="$SERVER_HOST"; redis_host="$SERVER_HOST"
+            pg_bind="127.0.0.1:5432:5432"; redis_bind="127.0.0.1:6379:6379"
+        fi
+        sed -e "s|__API_POSTGRES_HOST__|${pg_host}|g" -e "s|__API_REDIS_HOST__|${redis_host}|g" \
+            -e "s|__API_POSTGRES_PORT_BIND__|${pg_bind}|g" -e "s|__API_REDIS_PORT_BIND__|${redis_bind}|g" \
+            "$api_out" > "${api_out}.tmp" && mv "${api_out}.tmp" "$api_out"
+        # shellcheck disable=SC2086
+        assert_no_leaks "$api_out" $all_secrets
+        echo "service: ${API_SERVICE}" > apps/api/config/deploy.yml
+        # shellcheck disable=SC2086
+        write_secrets_file "apps/api/.kamal/secrets.${DEPLOY_ENVIRONMENT}" \
+            KAMAL_REGISTRY_PASSWORD POSTGRES_PASSWORD DATABASE_URL $(non_empty_vars "${MANIFEST_API_SECRET[@]}") \
+            $([ "$SSL_MODE" = cloudflare_origin ] && echo CLOUDFLARE_CERTIFICATE_PEM CLOUDFLARE_PRIVATE_KEY_PEM)
+        ok "apps/api/config/deploy.${DEPLOY_ENVIRONMENT}.yml + apps/api/.kamal/secrets.${DEPLOY_ENVIRONMENT}"
+    fi
+
+    if [ "$DEPLOY_WEB" = "true" ]; then
+        local web_out="apps/web/config/deploy.${DEPLOY_ENVIRONMENT}.yml"
+        local -a web_hosts=() proxy_hosts=("$FRONTEND_DOMAIN")
+        mkdir -p apps/web/config apps/web/.kamal
+        [ -f "$web_out" ] && cp "$web_out" "${web_out}.bak"
+        render_template apps/web/config/deploy.yml.template "$web_out"
+        while IFS= read -r h; do [ -n "$h" ] && web_hosts+=("$h"); done < <(get_resolved_hosts FRONTEND_WEB_HOSTS)
+        [ ${#web_hosts[@]} -gt 0 ] || die "no hosts resolved for FRONTEND_WEB_HOSTS"
+        py_helper yaml-list 6 "${web_hosts[@]}" > "$tmpdir/web_hosts"
+        [ "$WILDCARD_SUBDOMAINS" = "true" ] && proxy_hosts+=("*.${FRONTEND_DOMAIN}")
+        py_helper yaml-list 4 "${proxy_hosts[@]}" > "$tmpdir/proxy_hosts"
+        write_web_build_args_block "$tmpdir/web_args"
+        write_web_env_block "$tmpdir/web_env"
+        replace_block "$web_out" __SSH_KEYS_YAML__ "$tmpdir/ssh_keys"
+        replace_block "$web_out" __FRONTEND_WEB_HOSTS_YAML__ "$tmpdir/web_hosts"
+        replace_block "$web_out" __PROXY_HOSTS_YAML__ "$tmpdir/proxy_hosts"
+        replace_block "$web_out" __PROXY_SSL_YAML__ "$tmpdir/proxy_ssl"
+        replace_block "$web_out" __WEB_BUILD_ARGS_YAML__ "$tmpdir/web_args"
+        replace_block "$web_out" __WEB_ENV_YAML__ "$tmpdir/web_env"
+        # shellcheck disable=SC2086
+        assert_no_leaks "$web_out" $all_secrets
+        echo "service: ${WEB_SERVICE}" > apps/web/config/deploy.yml
+        # shellcheck disable=SC2086
+        write_secrets_file "apps/web/.kamal/secrets.${DEPLOY_ENVIRONMENT}" \
+            KAMAL_REGISTRY_PASSWORD $(non_empty_vars "${MANIFEST_WEB_SECRET[@]}") \
+            $([ "$SSL_MODE" = cloudflare_origin ] && echo CLOUDFLARE_CERTIFICATE_PEM CLOUDFLARE_PRIVATE_KEY_PEM)
+        ok "apps/web/config/deploy.${DEPLOY_ENVIRONMENT}.yml + apps/web/.kamal/secrets.${DEPLOY_ENVIRONMENT}"
+    fi
+    rm -rf "$tmpdir"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Summary, confirmation, preflight
+# ---------------------------------------------------------------------------
+
+show_summary() {
+    local role
+    echo ""
+    info "📋 Deployment summary"
+    echo "   Environment:   ${DEPLOY_ENVIRONMENT}${BRAND:+ (brand: $BRAND)}"
+    echo "   Env file:      ${ENV_FILE#"$REPO_ROOT"/}"
+    echo "   Mode:          $([ "$MULTI_SERVER_MODE" = true ] && echo multi-server || echo "single-server ($SERVER_HOST)")"
+    echo "   Deploy:        $([ "$DEPLOY_API" = true ] && echo -n "api ")$([ "$DEPLOY_WEB" = true ] && echo -n "web")"
+    echo "   Frontend:      https://${FRONTEND_DOMAIN}$([ "$WILDCARD_SUBDOMAINS" = true ] && echo " (+ *.${FRONTEND_DOMAIN})")"
+    echo "   API:           https://${API_DOMAIN}"
+    echo "   Images:        ${REGISTRY_SERVER}/${REGISTRY_NAMESPACE}/{${API_IMAGE_NAME},${WEB_IMAGE_NAME}}"
+    echo "   SSL:           ${SSL_MODE}"
+    if [ "$DEPLOY_API" = true ]; then
+        for role in $(api_roles); do
+            echo "   api/${role}: $(get_resolved_hosts "$(api_role_hosts_var "$role")" | tr '\n' ' ')"
+        done
+        echo "   postgres:      $(get_resolved_hosts API_POSTGRES_HOST | head -1) (${POSTGRES_IMAGE}, db ${DATABASE_NAME})"
+        echo "   redis:         $(get_resolved_hosts API_REDIS_HOST | head -1) (${REDIS_IMAGE})"
+    fi
+    [ "$DEPLOY_WEB" = true ] && echo "   web:           $(get_resolved_hosts FRONTEND_WEB_HOSTS | tr '\n' ' ')"
+    echo ""
+    return 0
+}
+
+confirm_target() {
+    [ "$ASSUME_YES" = "true" ] && return 0
+    [ -t 0 ] || die "no TTY for confirmation; pass --yes for non-interactive runs"
+    local answer
+    case "$DEPLOY_ENVIRONMENT" in
+        prod|production|*-prod|*-production)
+            read -r -p "Type '${DEPLOY_ENVIRONMENT}' to continue: " answer
+            [ "$answer" = "$DEPLOY_ENVIRONMENT" ] || die "cancelled" ;;
+        *)
+            read -r -p "Continue? (y/N): " answer
+            case "$answer" in [Yy]*) ;; *) die "cancelled" ;; esac ;;
+    esac
+}
+
+all_target_hosts() {
+    {
+        if [ "$DEPLOY_API" = true ]; then
+            service_hosts api
+            if [ "$SKIP_ACCESSORIES" != true ]; then
+                get_resolved_hosts API_POSTGRES_HOST
+                get_resolved_hosts API_REDIS_HOST
+            fi
+        fi
+        if [ "$DEPLOY_WEB" = true ]; then service_hosts web; fi
+    } | awk 'NF && !seen[$0]++'
+}
+
+preflight() {
+    local host unreachable=""
+    info ""
+    info "🔍 Preflight: SSH as ${SSH_USER} on port ${SSH_PORT}"
+    while IFS= read -r host; do
+        [ -z "$host" ] && continue
+        if ssh_reachable "$host"; then
+            echo -e "   ${GREEN}✓${NC} ${host}  $(run_ssh "$host" "docker ps --format '{{.Names}}' 2>/dev/null | wc -l | tr -d ' '") running container(s)"
+        else
+            echo -e "   ${RED}✗${NC} ${host}"
+            unreachable="${unreachable} ${host}"
+        fi
+    done < <(all_target_hosts)
+    if [ -n "$unreachable" ]; then
+        echo "" >&2
+        echo "   Fix SSH first: ssh -p ${SSH_PORT} ${SSH_USER}@<host>  (set SSH_KEY_PATH=key1,key2 to try several keys)" >&2
+        die "unreachable host(s):${unreachable}"
+    fi
+    ok "All hosts reachable"
+}
+
+# ---------------------------------------------------------------------------
+# Kamal helpers
+# ---------------------------------------------------------------------------
+
+# macOS: avoid Docker credential-helper/keychain prompts during `docker login` while
+# keeping Docker Desktop's buildx plugin and builder instances. Disable with
+# KAMAL_DOCKER_TEMP_CONFIG=false.
+with_temp_docker_config() {
+    if [ "${KAMAL_DOCKER_TEMP_CONFIG:-true}" != "true" ]; then "$@"; return $?; fi
+    local tmp_cfg rc=0
+    tmp_cfg="$(mktemp -d)" || { "$@"; return $?; }
+    mkdir -p "$tmp_cfg/cli-plugins"
+    [ -d "$HOME/.docker/cli-plugins" ] && cp -a "$HOME/.docker/cli-plugins/." "$tmp_cfg/cli-plugins/" 2>/dev/null
+    [ -d "$HOME/.docker/buildx" ] && cp -a "$HOME/.docker/buildx" "$tmp_cfg/" 2>/dev/null
+    echo '{}' > "$tmp_cfg/config.json"
+    ( export DOCKER_CONFIG="$tmp_cfg"; "$@" ) || rc=$?
+    rm -rf "$tmp_cfg"
+    return $rc
+}
+
+kamal_in() {
+    local svc="$1"; shift
+    ( cd "${REPO_ROOT}/apps/${svc}" && kamal "$@" -c config/deploy.yml -d "$DEPLOY_ENVIRONMENT" )
+}
+
+capture_current_version() {
+    kamal_in "$1" app version 2>/dev/null | grep -oE '^[0-9a-f]{7,40}(_uncommitted_[0-9a-f]+)?$' | head -1 || true
+}
+
+# One version for both `kamal build push` and `kamal deploy --skip-push`. Kamal appends a
+# RANDOM suffix for dirty trees, so letting each command compute its own would deploy a tag
+# that was never pushed.
+compute_build_version() {
+    local sha
+    if sha="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null)"; then
+        if [ -n "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null)" ]; then
+            warn "Working tree has uncommitted changes; they will be built into the image."
+            echo "${sha}_uncommitted_$(openssl rand -hex 4)"
+        else
+            echo "$sha"
+        fi
+    else
+        echo "build-$(date -u +%Y%m%d%H%M%S)"
+    fi
+}
+
+resolve_skip_build_version() {
+    local svc="$1" version="${KAMAL_SKIP_BUILD_VERSION:-}"
+    [ -z "$version" ] && version="$(capture_current_version "$svc")"
+    if [ -z "$version" ]; then
+        echo -e "${RED}❌ --skip-build: no image version to reuse for ${svc}.${NC}" >&2
+        echo "   Set KAMAL_SKIP_BUILD_VERSION=<tag already in the registry>, or drop --skip-build." >&2
+        return 1
+    fi
+    echo "$version"
+}
+
+# Kamal 2.12 can report failure after a healthy boot when image prune hits a
+# docker.io-prefix tag mismatch ("No such image"). Treat exactly that case as success.
+deploy_failed_only_on_prune() {
+    local log="$1"
+    grep -q "Prune old containers and images" "$log" && grep -q "Container is healthy" "$log" && grep -q "No such image:" "$log"
+}
+
+run_kamal_deploy() {
+    local svc="$1"; shift
+    local log rc=0
+    log="$(mktemp)"
+    with_temp_docker_config kamal_in "$svc" deploy "$@" 2>&1 | tee "$log" || rc=$?
+    if [ "$rc" -ne 0 ] && deploy_failed_only_on_prune "$log"; then
+        warn "Kamal failed during image prune after a healthy boot (known tag mismatch). New containers are running."
+        rc=0
+    fi
+    rm -f "$log"
+    return $rc
+}
+
+handle_lock() {
+    local svc="$1" status
+    status="$(kamal_in "$svc" lock status 2>&1 || true)"
+    echo "$status" | grep -qiE "locked by|lock already in place" || return 0
+    warn "Deploy lock is held for ${svc}:"
+    echo "$status" | grep -E "Locked by|Version|Message" | sed 's/^/     /' >&2
+    if [ "$FORCE_UNLOCK" != "true" ]; then
+        [ -t 0 ] && [ "$ASSUME_YES" != "true" ] || die "another deploy may be running; re-run with --force-unlock if it is stale"
+        local answer
+        read -r -p "Release this lock? Only if no other deploy is running (y/N): " answer
+        case "$answer" in [Yy]*) ;; *) die "lock kept" ;; esac
+    fi
+    kamal_in "$svc" lock release
+}
+
+print_diagnostics() {
+    local svc="$1" kamal_service host
+    [ "$svc" = "api" ] && kamal_service="$API_SERVICE" || kamal_service="$WEB_SERVICE"
+    host="$(service_hosts "$svc" | head -1)"
+    [ -n "$host" ] || return 0
+    info "🔎 Diagnostics for ${svc} on ${host}"
+    run_ssh "$host" "echo '--- kamal-proxy (tail 60)'; docker logs --tail 60 kamal-proxy 2>&1; \
+        echo '--- ${kamal_service} containers'; docker ps -a --filter label=service=${kamal_service} --format '{{.Names}}\t{{.Status}}' | head -10; \
+        c=\$(docker ps -a --filter label=service=${kamal_service} --filter label=role=web --format '{{.Names}}' | head -1); \
+        [ -n \"\$c\" ] && { echo \"--- logs \$c (tail 120)\"; docker logs --tail 120 \"\$c\" 2>&1; }"
+    return 0
+}
+
+# --- Accessories -----------------------------------------------------------
+
+accessory_running() {
+    local host="$1" name="$2"
+    [ -n "$(run_ssh "$host" "docker ps -q --filter label=service=${API_SERVICE}-${name}")" ]
+}
+
+wait_for_accessory() {
+    local host="$1" name="$2" probe="$3" check attempt=1
+    check="c=\$(docker ps -q --filter label=service=${API_SERVICE}-${name} | head -1); [ -n \"\$c\" ] && docker exec \"\$c\" ${probe}"
+    info "   Waiting for ${name} on ${host}..."
+    while [ $attempt -le 30 ]; do
+        if run_ssh_strict "$host" "$check" >/dev/null 2>&1; then ok "${name} ready"; return 0; fi
+        sleep 2; attempt=$((attempt + 1))
+    done
+    run_ssh "$host" "docker ps -a --filter label=service=${API_SERVICE}-${name}; c=\$(docker ps -aq --filter label=service=${API_SERVICE}-${name} | head -1); [ -n \"\$c\" ] && docker logs --tail 60 \"\$c\""
+    return 1
+}
+
+# Multi-server: the data store is up, but can the app hosts actually reach it?
+check_port_from_app_host() {
+    local target="$1" port="$2" probe
+    probe="$(service_hosts api | head -1)"
+    [ "$MULTI_SERVER_MODE" = "true" ] && [ -n "$probe" ] && [ "$probe" != "$target" ] || return 0
+    run_ssh_strict "$probe" "timeout 3 bash -c 'echo > /dev/tcp/${target}/${port}'" 2>/dev/null && return 0
+    die "${probe} cannot reach ${target}:${port}. Open it on the private network / firewall (never to the internet)."
+}
+
+stop_workers() {
+    local role host
+    for role in ${API_WORKER_ROLES:-}; do
+        while IFS= read -r host; do
+            [ -z "$host" ] && continue
+            run_ssh "$host" "ids=\$(docker ps -q --filter label=service=${API_SERVICE} --filter label=role=${role} --filter label=destination=${DEPLOY_ENVIRONMENT}); [ -n \"\$ids\" ] && docker stop \$ids >/dev/null"
+        done < <(get_resolved_hosts "$(api_role_hosts_var "$role")")
+    done
+    return 0
+}
+
+boot_accessory() {
+    local name="$1" out rc=0
+    out="$(kamal_in api accessory boot "$name" 2>&1)" || rc=$?
+    printf '%s\n' "$out"
+    [ $rc -eq 0 ] && return 0
+    echo "$out" | grep -qi "already exists" && { kamal_in api accessory start "$name"; return $?; }
+    return $rc
+}
+
+ensure_accessories() {
+    if [ "$SKIP_ACCESSORIES" = "true" ]; then warn "Skipping Postgres/Redis (--skip-accessories)"; return 0; fi
+    local pg_host redis_host
+    pg_host="$(get_resolved_hosts API_POSTGRES_HOST | head -1)"
+    redis_host="$(get_resolved_hosts API_REDIS_HOST | head -1)"
+    info ""
+    info "🗄️  Accessories"
+    if accessory_running "$pg_host" postgres && accessory_running "$redis_host" redis; then
+        ok "Postgres and Redis already running (not recycled)"
+    else
+        # Workers hold Redis/DB connections; stop them before (re)booting data stores.
+        # kamal deploy starts fresh workers afterwards.
+        stop_workers
+        accessory_running "$pg_host" postgres || boot_accessory postgres || return 1
+        accessory_running "$redis_host" redis || boot_accessory redis || return 1
+    fi
+    wait_for_accessory "$pg_host" postgres "pg_isready -U postgres -q" || return 1
+    wait_for_accessory "$redis_host" redis "redis-cli ping" || return 1
+    check_port_from_app_host "$pg_host" 5432
+    check_port_from_app_host "$redis_host" 6379
+}
+
+record_rollback_version() {
+    local svc="$1" version="$2"
+    [ -n "$version" ] || return 0
+    mkdir -p "apps/${svc}/.kamal"
+    echo "$version" > "apps/${svc}/.kamal/last_deploy_version.${DEPLOY_ENVIRONMENT}"
+}
+
+deploy_service() {
+    local svc="$1" label pre post version
+    local -a deploy_args=()
+    [ "$svc" = "api" ] && label="API" || label="Web"
+    info ""
+    info "🚀 Deploying ${label}"
+    handle_lock "$svc"
+    kamal_in "$svc" server bootstrap || { print_diagnostics "$svc"; return 1; }
+    pre="$(capture_current_version "$svc")"
+    if [ "$svc" = "api" ]; then ensure_accessories || return 1; fi
+
+    if [ "$SKIP_BUILD" = "true" ]; then
+        version="$(resolve_skip_build_version "$svc")" || return 1
+        info "   Reusing image version ${version}"
+    else
+        version="$BUILD_VERSION"
+        info "   Building + pushing ${label} image (version ${version})"
+        with_temp_docker_config kamal_in "$svc" build push --version "$version" || { print_diagnostics "$svc"; return 1; }
+    fi
+    deploy_args=(--skip-push --version "$version")
+    run_kamal_deploy "$svc" "${deploy_args[@]}" || { print_diagnostics "$svc"; return 1; }
+
+    post="$(capture_current_version "$svc")"
+    ok "${label} running version ${post:-$version}"
+    if [ -n "$pre" ] && [ "$pre" != "$post" ]; then
+        record_rollback_version "$svc" "$pre"
+        info "   ⏪ Undo with: bin/kamal_deploy rollback ${DEPLOY_ENVIRONMENT} --${svc}${BRAND:+ -b $BRAND}"
+    fi
+    return 0
+}
+
+prune_service() {
+    info "🧹 kamal prune all (${1}, ${DEPLOY_ENVIRONMENT}) - keeps the newest ${RETAIN_CONTAINERS} images/containers"
+    kamal_in "$1" prune all
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+cmd_generate() {
+    prepare
+    generate_configs
+    echo ""
+    info "These files are local. Kamal commands work against them, but remote env files only"
+    info "exist after a deploy. Never copy generated deploy YAML into DOCUMENTATION/."
+}
+
+cmd_preflight() {
+    prepare
+    show_summary
+    preflight
+}
+
+cmd_deploy() {
+    require_cmd kamal "gem install kamal"
+    [ "$SKIP_BUILD" = "true" ] || require_cmd docker
+    prepare
+    show_summary
+    confirm_target
+    generate_configs
+    preflight
+    BUILD_VERSION="$(compute_build_version)"
+    if [ "$RUN_PRUNE" = "true" ]; then
+        [ "$DEPLOY_API" = "true" ] && prune_service api
+        [ "$DEPLOY_WEB" = "true" ] && prune_service web
+    fi
+    if [ "$DEPLOY_API" = "true" ]; then deploy_service api || die "API deploy failed"; fi
+    if [ "$DEPLOY_WEB" = "true" ]; then deploy_service web || die "Web deploy failed"; fi
+    echo ""
+    ok "Deploy complete"
+    [ "$DEPLOY_WEB" = "true" ] && echo "   🌐 https://${FRONTEND_DOMAIN}"
+    [ "$DEPLOY_API" = "true" ] && echo "   🔧 https://${API_DOMAIN}/health"
+    echo "   Console: bin/ops console ${DEPLOY_ENVIRONMENT}    Logs: bin/ops logs ${DEPLOY_ENVIRONMENT} api"
+}
+
+rollback_one() {
+    local svc="$1" version="$2" file="apps/${1}/.kamal/last_deploy_version.${DEPLOY_ENVIRONMENT}"
+    [ -f "apps/${svc}/config/deploy.${DEPLOY_ENVIRONMENT}.yml" ] || { echo -e "${RED}❌ [${svc}] no generated config; run: bin/kamal_deploy generate ${DEPLOY_ENVIRONMENT} ...${NC}" >&2; return 1; }
+    [ -z "$version" ] && [ -f "$file" ] && version="$(cat "$file")"
+    if [ -z "$version" ]; then
+        echo -e "${RED}❌ [${svc}] no recorded previous version. Use --list or --version <v>.${NC}" >&2
+        return 1
+    fi
+    info "⏪ [${svc}] rolling back to ${version}"
+    kamal_in "$svc" rollback "$version" || { echo -e "${RED}❌ [${svc}] rollback failed (container no longer retained? see retain_containers)${NC}" >&2; return 1; }
+    ok "[${svc}] now on ${version}"
+}
+
+# Versions retained on EVERY host of EVERY role (mirrors Kamal's own container_available?
+# check), newest first. Then prompt for one.
+rollback_list() {
+    local svc="$1" kamal_service roles role host first=1 tmp choice i=0 v
+    local -a versions=()
+    if [ "$svc" = "api" ]; then kamal_service="$API_SERVICE"; roles="$(api_roles)"; else kamal_service="$WEB_SERVICE"; roles="web"; fi
+    tmp="$(mktemp -d)"
+    for role in $roles; do
+        local var
+        if [ "$svc" = "api" ]; then var="$(api_role_hosts_var "$role")"; else var="FRONTEND_WEB_HOSTS"; fi
+        while IFS= read -r host; do
+            [ -z "$host" ] && continue
+            run_ssh "$host" "docker ps -a --filter label=service=${kamal_service} --filter label=role=${role} --filter label=destination=${DEPLOY_ENVIRONMENT} --format '{{.Names}}'" \
+                | sed "s/^${kamal_service}-${role}-${DEPLOY_ENVIRONMENT}-//" > "$tmp/this"
+            if [ "$first" = 1 ]; then cp "$tmp/this" "$tmp/all"; first=0
+            else grep -Fxf "$tmp/this" "$tmp/all" > "$tmp/next" || true; mv "$tmp/next" "$tmp/all"; fi
+        done < <(get_resolved_hosts "$var")
+    done
+    if [ ! -s "$tmp/all" ]; then rm -rf "$tmp"; warn "[${svc}] no version is retained on all hosts"; return 0; fi
+    info "[${svc}] retained versions (newest first):"
+    while IFS= read -r v; do i=$((i + 1)); versions+=("$v"); echo "   $i) $v"; done < "$tmp/all"
+    rm -rf "$tmp"
+    read -r -p "Roll back ${svc} to # (Enter to cancel): " choice
+    [ -z "$choice" ] && { echo "cancelled"; return 0; }
+    case "$choice" in *[!0-9]*) die "not a number: $choice" ;; esac
+    [ "$choice" -ge 1 ] && [ "$choice" -le ${#versions[@]} ] || die "out of range"
+    rollback_one "$svc" "${versions[$((choice - 1))]}"
+}
+
+cmd_rollback() {
+    require_cmd kamal
+    local status=0
+    if [ "$ROLLBACK_LIST" = "true" ]; then
+        prepare
+        [ "$DEPLOY_API" = "true" ] && { rollback_list api || status=1; }
+        [ "$DEPLOY_WEB" = "true" ] && { rollback_list web || status=1; }
+    else
+        load_project_config
+        [ "$DEPLOY_API" = "true" ] && { rollback_one api "$ROLLBACK_VERSION" || status=1; }
+        [ "$DEPLOY_WEB" = "true" ] && { rollback_one web "$ROLLBACK_VERSION" || status=1; }
+    fi
+    return $status
+}
+
+cmd_prune() {
+    require_cmd kamal
+    prepare
+    generate_configs
+    [ "$DEPLOY_API" = "true" ] && prune_service api
+    [ "$DEPLOY_WEB" = "true" ] && prune_service web
+    return 0
+}
+
+export_host_vars() {
+    local var
+    export SSH_USER SSH_PORT SSH_KEY_PATH DEPLOY_ENVIRONMENT APP_SLUG HOST_CONFIG_DIR API_WORKER_ROLES
+    export GRAFANA_CLOUD_PROM_REMOTE_WRITE_URL GRAFANA_CLOUD_PROM_REMOTE_WRITE_USERNAME GRAFANA_CLOUD_PROM_REMOTE_WRITE_PASSWORD
+    # provision_deploy_hosts maps hosts to roles from these lists; resolve single-server too.
+    for var in $(multi_server_vars); do
+        export "$var=$(get_resolved_hosts "$var" | paste -sd, -)"
+    done
+}
+
+cmd_provision_hosts() {
+    require_cmd kamal
+    DEPLOY_API=true; DEPLOY_WEB=true; SKIP_ACCESSORIES=false
+    prepare
+    if [ "$PROVISION_CHECK" != "true" ]; then
+        generate_configs
+        info "🔧 kamal server bootstrap (installs Docker if missing)"
+        kamal_in api server bootstrap || warn "API bootstrap failed; continuing with OS provisioning"
+        kamal_in web server bootstrap || warn "Web bootstrap failed; continuing with OS provisioning"
+    fi
+    local -a hosts=()
+    while IFS= read -r h; do [ -n "$h" ] && hosts+=("$h"); done < <(all_target_hosts)
+    export_host_vars
+    local -a args=()
+    [ "$PROVISION_CHECK" = "true" ] && args+=(--check)
+    [ "$PROVISION_FORCE" = "true" ] && args+=(--force)
+    "${SCRIPT_DIR}/provision_deploy_hosts" "${args[@]}" "${hosts[@]}"
+}
+
+cmd_cleanup() {
+    require_cmd kamal
+    DEPLOY_API=true; DEPLOY_WEB=true; SKIP_ACCESSORIES=false
+    prepare
+    generate_configs
+    show_summary
+    echo -e "${RED}⚠️  DESTRUCTIVE: removes app containers, kamal-proxy, Postgres and Redis INCLUDING DATA${NC}"
+    echo -e "${RED}   on every host above$([ "$MAINTENANCE_NUCLEAR" = true ] && echo ", then uninstalls Docker").${NC}"
+    echo "   Disk pressure? Use 'bin/kamal_deploy prune ${DEPLOY_ENVIRONMENT}' instead - it never touches data."
+    echo "   Back up first: bin/ops db-backup ${DEPLOY_ENVIRONMENT}"
+    local answer
+    [ -t 0 ] || die "cleanup requires an interactive terminal"
+    read -r -p "Type 'DELETE ${DEPLOY_ENVIRONMENT}' to continue: " answer
+    [ "$answer" = "DELETE ${DEPLOY_ENVIRONMENT}" ] || die "cancelled"
+    kamal_in web remove -y || warn "web remove reported errors"
+    kamal_in api remove -y || warn "api remove reported errors"
+    if [ "$MAINTENANCE_NUCLEAR" = "true" ]; then
+        local host
+        while IFS= read -r host; do
+            [ -z "$host" ] && continue
+            info "   [$host] uninstalling Docker"
+            run_ssh "$host" "docker system prune -af --volumes; apt-get purge -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin; rm -rf /var/lib/docker /var/lib/containerd /etc/docker"
+        done < <(all_target_hosts)
+    fi
+    ok "Cleanup finished. The next deploy re-bootstraps hosts."
+}
+
+main() {
+    parse_args "$@"
+    case "$COMMAND" in
+        deploy) cmd_deploy ;;
+        generate) cmd_generate ;;
+        preflight) cmd_preflight ;;
+        rollback) cmd_rollback ;;
+        prune) cmd_prune ;;
+        provision-hosts) cmd_provision_hosts ;;
+        cleanup) cmd_cleanup ;;
+    esac
+}
+
+main "$@"

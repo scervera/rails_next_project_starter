@@ -1,0 +1,398 @@
+#!/usr/bin/env bash
+# rails-next-project-setup/new-project
+#
+# Scaffold a Rails API + Next.js monorepo with the Kamal deploy/ops tooling distilled from
+# Iglesium. Interactive by default; every prompt has a flag for scripted use.
+#
+#   ./new-project                                         # interactive wizard
+#   ./new-project --name "Acme Portal" --domain acme.com --registry-namespace acme \
+#                 --dir ~/projects/acme-portal --yes      # non-interactive
+#   ./new-project --scripts-only ~/projects/acme-portal   # upgrade bin/ in an existing project
+#
+# Run ./new-project --help for all options.
+
+set -eo pipefail
+
+SETUP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SKELETON="${SETUP_DIR}/skeleton"
+VERSION="1.0.0"
+
+if [ -t 1 ]; then RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; BOLD='\033[1m'; NC='\033[0m'
+else RED=''; GREEN=''; YELLOW=''; BLUE=''; BOLD=''; NC=''; fi
+die()  { echo -e "${RED}❌ $*${NC}" >&2; exit 1; }
+warn() { echo -e "${YELLOW}⚠️  $*${NC}" >&2; }
+info() { echo -e "${BLUE}$*${NC}"; }
+ok()   { echo -e "${GREEN}✅ $*${NC}"; }
+step() { echo ""; echo -e "${BOLD}▸ $*${NC}"; }
+
+usage() {
+    cat <<'EOF'
+Usage: new-project [options]
+
+Project
+  --name "Display Name"        Human name (required; prompted if missing)
+  --slug slug                  kebab-case id for images, dirs, DB names (default: from --name)
+  --dir PATH                   Target directory (default: ./<slug>)
+  --domain example.com         Production frontend domain (API defaults to api.<domain>)
+  --api-domain host            Production API domain (default: api.<domain>)
+  --registry-server host       Container registry (default: docker.io)
+  --registry-namespace name    Registry user/org (required; prompted if missing)
+  --workers "a b"              Sidekiq roles: "worker-light worker-heavy" (default), "worker", or "none"
+  --pgvector                   Use pgvector/pgvector:pg17 instead of postgres:17
+  --brands "a,b"               Allowed -b brand slugs (default: any)
+
+Local development
+  --dev-domain host            Base host for dev URLs: localhost (default) or e.g. acme.test
+  --dev-data docker|brew       How bin/dev runs Postgres/Redis (default: docker)
+  --api-port N --web-port N    Host-dev ports (default 8081 / 8080)
+
+Toolchain
+  --ruby X.Y.Z                 Ruby for the API image (default: local `ruby`, else 3.3.6)
+  --node N                     Node major for the web image + CI (default: local `node`, else 22)
+  --next-version V             create-next-app version (default: 15)
+  --skip-rails                 Do not run `rails new` (overlay only; for existing apps/api)
+  --skip-next                  Do not run create-next-app (overlay only)
+  --skip-tests                 Do not run bin/test_deploy_scripts at the end
+  --git                        git init + initial commit
+
+Other
+  --scripts-only DIR           Upgrade bin/ (and deploy templates if missing) in an existing project
+  --force                      Allow a non-empty target directory
+  -y, --yes                    Accept defaults; never prompt
+  -h, --help
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Options
+# ---------------------------------------------------------------------------
+NAME=""; SLUG=""; TARGET=""; DOMAIN=""; API_DOMAIN_OPT=""; REGISTRY_SERVER="docker.io"; REGISTRY_NAMESPACE=""
+WORKERS="__unset__"; PGVECTOR=false; BRANDS=""; DEV_DOMAIN=""; DEV_DATA=""; API_PORT=8081; WEB_PORT=8080
+RUBY_V=""; NODE_V=""; NEXT_VERSION="15"; SKIP_RAILS=false; SKIP_NEXT=false; SKIP_TESTS=false; DO_GIT=false
+SCRIPTS_ONLY=""; FORCE=false; YES=false
+
+need_val() { [ -n "${2:-}" ] || die "$1 requires a value"; }
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --name) need_val "$@"; NAME="$2"; shift ;;
+        --slug) need_val "$@"; SLUG="$2"; shift ;;
+        --dir) need_val "$@"; TARGET="$2"; shift ;;
+        --domain) need_val "$@"; DOMAIN="$2"; shift ;;
+        --api-domain) need_val "$@"; API_DOMAIN_OPT="$2"; shift ;;
+        --registry-server) need_val "$@"; REGISTRY_SERVER="$2"; shift ;;
+        --registry-namespace) need_val "$@"; REGISTRY_NAMESPACE="$2"; shift ;;
+        --workers) [ $# -ge 2 ] || die "--workers requires a value"; WORKERS="$2"; shift ;;
+        --pgvector) PGVECTOR=true ;;
+        --brands) need_val "$@"; BRANDS="$2"; shift ;;
+        --dev-domain) need_val "$@"; DEV_DOMAIN="$2"; shift ;;
+        --dev-data) need_val "$@"; DEV_DATA="$2"; shift ;;
+        --api-port) need_val "$@"; API_PORT="$2"; shift ;;
+        --web-port) need_val "$@"; WEB_PORT="$2"; shift ;;
+        --ruby) need_val "$@"; RUBY_V="$2"; shift ;;
+        --node) need_val "$@"; NODE_V="$2"; shift ;;
+        --next-version) need_val "$@"; NEXT_VERSION="$2"; shift ;;
+        --skip-rails) SKIP_RAILS=true ;;
+        --skip-next) SKIP_NEXT=true ;;
+        --skip-tests) SKIP_TESTS=true ;;
+        --git) DO_GIT=true ;;
+        --scripts-only) need_val "$@"; SCRIPTS_ONLY="$2"; shift ;;
+        --force) FORCE=true ;;
+        -y|--yes|--non-interactive) YES=true ;;
+        -h|--help) usage; exit 0 ;;
+        --version) echo "$VERSION"; exit 0 ;;
+        *) die "unknown option: $1 (see --help)" ;;
+    esac
+    shift
+done
+
+command -v python3 >/dev/null 2>&1 || die "python3 is required"
+[ -d "$SKELETON" ] || die "skeleton/ not found next to $0"
+
+# ---------------------------------------------------------------------------
+# --scripts-only: upgrade tooling in an existing project
+# ---------------------------------------------------------------------------
+if [ -n "$SCRIPTS_ONLY" ]; then
+    dest="$(cd "$SCRIPTS_ONLY" && pwd)" || die "no such directory: $SCRIPTS_ONLY"
+    [ -f "$dest/config/deploy/project.env" ] || die "$dest has no config/deploy/project.env (not generated by this tool)"
+    stamp="$(date +%Y%m%d%H%M%S)"
+    info "Upgrading bin/ in $dest (backup: bin.bak.$stamp)"
+    cp -R "$dest/bin" "$dest/bin.bak.$stamp"
+    cp -R "$SKELETON/bin/." "$dest/bin/"
+    chmod +x "$dest"/bin/kamal_deploy "$dest"/bin/ops "$dest"/bin/env-check "$dest"/bin/dev "$dest"/bin/dev-stop \
+        "$dest"/bin/dev-docker "$dest"/bin/dev-logs "$dest"/bin/restart "$dest"/bin/provision_deploy_hosts "$dest"/bin/test_deploy_scripts
+    for t in apps/api/config/deploy.yml.template apps/web/config/deploy.yml.template; do
+        if [ -f "$dest/$t" ] && ! cmp -s "$SKELETON/$t" "$dest/$t"; then
+            warn "$t differs from the skeleton — left untouched. Compare: diff $SKELETON/$t $dest/$t"
+        elif [ ! -f "$dest/$t" ]; then
+            cp "$SKELETON/$t" "$dest/$t"; ok "added $t"
+        fi
+    done
+    ( cd "$dest" && bin/env-check ) || warn "env-check reported problems"
+    ( cd "$dest" && bin/test_deploy_scripts ) || die "deploy script tests failed after upgrade (restore from bin.bak.$stamp)"
+    ok "bin/ upgraded. Review: git -C $dest diff -- bin/"
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Wizard
+# ---------------------------------------------------------------------------
+INTERACTIVE=true
+{ [ "$YES" = true ] || [ ! -t 0 ]; } && INTERACTIVE=false
+
+ask() {  # ask VAR "Prompt" "default"
+    local var="$1" prompt="$2" def="${3:-}" ans
+    if [ "$INTERACTIVE" = true ]; then
+        read -r -p "$(echo -e "${BOLD}${prompt}${NC}${def:+ [$def]}: ")" ans
+        printf -v "$var" '%s' "${ans:-$def}"
+    else
+        printf -v "$var" '%s' "$def"
+    fi
+}
+
+slugify() { echo "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'; }
+
+[ "$INTERACTIVE" = true ] && { echo -e "${BOLD}Rails API + Next.js project setup${NC} (v${VERSION})"; echo "Press Enter to accept [defaults]."; echo ""; }
+
+[ -n "$NAME" ] || ask NAME "Project display name" ""
+[ -n "$NAME" ] || die "--name is required"
+[ -n "$SLUG" ] || { def="$(slugify "$NAME")"; if [ "$INTERACTIVE" = true ]; then ask SLUG "Slug (images, DB, dirs)" "$def"; else SLUG="$def"; fi; }
+case "$SLUG" in ''|*[!a-z0-9-]*|-*|*-) die "slug '$SLUG' must be kebab-case (a-z, 0-9, -)" ;; esac
+[ -n "$TARGET" ] || { if [ "$INTERACTIVE" = true ]; then ask TARGET "Target directory" "$PWD/$SLUG"; else TARGET="$PWD/$SLUG"; fi; }
+[ -n "$DOMAIN" ] || ask DOMAIN "Production frontend domain" "${SLUG}.com"
+[ -n "$API_DOMAIN_OPT" ] || API_DOMAIN_OPT="api.${DOMAIN}"
+[ -n "$REGISTRY_NAMESPACE" ] || ask REGISTRY_NAMESPACE "Registry namespace (Docker Hub user/org) on ${REGISTRY_SERVER}" ""
+[ -n "$REGISTRY_NAMESPACE" ] || die "--registry-namespace is required"
+if [ "$WORKERS" = "__unset__" ]; then ask WORKERS "Sidekiq roles (\"worker-light worker-heavy\", \"worker\", \"none\")" "worker-light worker-heavy"; fi
+case "$WORKERS" in none|"") WORKERS="" ;; esac
+for r in $WORKERS; do case "$r" in *[!a-z0-9-]*|-*) die "invalid worker role '$r'" ;; esac; done
+[ -n "$DEV_DOMAIN" ] || ask DEV_DOMAIN "Dev base host (localhost, or ${SLUG}.test for subdomain tenancy)" "localhost"
+if [ -z "$DEV_DATA" ]; then
+    # A Homebrew Postgres already owning 5432 would shadow the compose container.
+    def_data="docker"
+    brew services list 2>/dev/null | grep -qE '^postgresql.*started' && def_data="brew"
+    ask DEV_DATA "Local Postgres/Redis via (docker|brew)" "$def_data"
+fi
+case "$DEV_DATA" in docker|brew) ;; *) die "--dev-data must be docker or brew" ;; esac
+
+if [ -z "$RUBY_V" ]; then RUBY_V="$(ruby -e 'print RUBY_VERSION' 2>/dev/null || echo 3.3.6)"; fi
+if [ -z "$NODE_V" ]; then NODE_V="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 22)"; fi
+POSTGRES_IMAGE="postgres:17"; [ "$PGVECTOR" = true ] && POSTGRES_IMAGE="pgvector/pgvector:pg17"
+DB_PREFIX="$(echo "$SLUG" | tr '-' '_')"
+DEV_API_HOST="localhost"; [ "$DEV_DOMAIN" != "localhost" ] && DEV_API_HOST="api.${DEV_DOMAIN}"
+if [ "$DEV_DATA" = "brew" ]; then DEV_DB_URL="postgresql://localhost:5432/${DB_PREFIX}_development"
+else DEV_DB_URL="postgresql://postgres:postgres@127.0.0.1:5432/${DB_PREFIX}_development"; fi
+
+case "$TARGET" in /*) ;; *) TARGET="$PWD/$TARGET" ;; esac
+if [ -e "$TARGET" ] && [ -n "$(ls -A "$TARGET" 2>/dev/null)" ] && [ "$FORCE" != true ]; then
+    die "$TARGET exists and is not empty (use --force to overlay)"
+fi
+
+echo ""
+echo -e "${BOLD}Summary${NC}"
+cat <<EOF
+  Name / slug        ${NAME} / ${SLUG}
+  Directory          ${TARGET}
+  Production         https://${DOMAIN}  (API https://${API_DOMAIN_OPT})
+  Staging            https://staging.${DOMAIN}  (API https://api.staging.${DOMAIN})
+  Images             ${REGISTRY_SERVER}/${REGISTRY_NAMESPACE}/${SLUG}-{api,web}
+  Sidekiq roles      ${WORKERS:-none}
+  Postgres image     ${POSTGRES_IMAGE}
+  Ruby / Node        ${RUBY_V} / ${NODE_V}   (create-next-app@${NEXT_VERSION})
+  Dev                http://${DEV_DOMAIN}:${WEB_PORT}  API :${API_PORT}  data via ${DEV_DATA}
+  Generate apps      rails new: $([ "$SKIP_RAILS" = true ] && echo skip || echo yes)   create-next-app: $([ "$SKIP_NEXT" = true ] && echo skip || echo yes)
+EOF
+if [ "$INTERACTIVE" = true ]; then
+    read -r -p "Create project? (Y/n): " go
+    case "$go" in [Nn]*) die "cancelled" ;; esac
+fi
+
+# ---------------------------------------------------------------------------
+# 1. Generate the apps
+# ---------------------------------------------------------------------------
+mkdir -p "$TARGET/apps"
+
+if [ "$SKIP_RAILS" != true ] && [ ! -f "$TARGET/apps/api/Gemfile" ]; then
+    step "rails new apps/api (API mode, PostgreSQL)"
+    command -v rails >/dev/null 2>&1 || die "rails not installed (gem install rails) — or pass --skip-rails"
+    ( cd "$TARGET" && rails new apps/api --api --database=postgresql --skip-git --skip-docker --skip-kamal \
+        --skip-thruster --skip-solid --skip-ci --skip-test --skip-system-test --skip-action-mailbox \
+        --skip-action-text --skip-jbuilder )
+    step "Adding gems: sidekiq, rack-cors, aws-sdk-s3, dotenv-rails, rspec-rails"
+    ( cd "$TARGET/apps/api" && bundle add sidekiq rack-cors && bundle add aws-sdk-s3 --require=false \
+        && bundle add dotenv-rails rspec-rails --group "development,test" && bin/rails generate rspec:install )
+fi
+
+if [ "$SKIP_NEXT" != true ] && [ ! -f "$TARGET/apps/web/package.json" ]; then
+    step "create-next-app@${NEXT_VERSION} apps/web (TypeScript, App Router, Tailwind, src/)"
+    command -v npx >/dev/null 2>&1 || die "npx not installed — or pass --skip-next"
+    ( cd "$TARGET/apps" && npx --yes "create-next-app@${NEXT_VERSION}" web --ts --tailwind --eslint --app \
+        --src-dir --import-alias "@/*" --use-npm --disable-git --no-turbopack --yes )
+fi
+
+# ---------------------------------------------------------------------------
+# 2. Overlay the skeleton (render {{TOKENS}} in *.tmpl, dot.X -> .X)
+# ---------------------------------------------------------------------------
+step "Writing deploy tooling, Docker, CI and docs"
+
+worker_host_examples=""
+for r in $WORKERS; do
+    worker_host_examples="${worker_host_examples:+${worker_host_examples}\n}# API_$(echo "$r" | tr '[:lower:]-' '[:upper:]_')_HOSTS=worker1.example.com"
+done
+
+export TPL_APP_NAME="$NAME" TPL_APP_SLUG="$SLUG" TPL_APP_DB_PREFIX="$DB_PREFIX" TPL_GENERATED_ON="$(date +%Y-%m-%d)"
+export TPL_API_WORKER_ROLES="$WORKERS" TPL_POSTGRES_IMAGE="$POSTGRES_IMAGE" TPL_BRANDS="$BRANDS"
+export TPL_DEV_BASE_DOMAIN="$DEV_DOMAIN" TPL_DEV_API_HOST="$DEV_API_HOST" TPL_DEV_API_PORT="$API_PORT" TPL_DEV_WEB_PORT="$WEB_PORT"
+export TPL_DOCKER_DEV_API_PORT=9081 TPL_DOCKER_DEV_WEB_PORT=9080 TPL_DEV_DATA_SERVICES="$DEV_DATA" TPL_DEV_DATABASE_URL="$DEV_DB_URL"
+export TPL_RUBY_VERSION="$RUBY_V" TPL_NODE_VERSION="$NODE_V" TPL_REGISTRY_SERVER="$REGISTRY_SERVER" TPL_REGISTRY_NAMESPACE="$REGISTRY_NAMESPACE"
+export TPL_PROD_DOMAIN="$DOMAIN" TPL_PROD_API_DOMAIN="$API_DOMAIN_OPT" TPL_WORKER_HOST_EXAMPLES="$(printf '%b' "$worker_host_examples")"
+
+python3 - "$SKELETON" "$TARGET" <<'PY'
+import os, re, shutil, stat, sys
+from pathlib import Path
+
+src_root, dst_root = Path(sys.argv[1]), Path(sys.argv[2])
+tokens = {k[4:]: v for k, v in os.environ.items() if k.startswith("TPL_")}
+token_re = re.compile(r"\{\{([A-Z_]+)\}\}")
+
+def render(text, extra=None, origin=""):
+    values = dict(tokens, **(extra or {}))
+    def sub(m):
+        if m.group(1) not in values:
+            raise SystemExit(f"unknown token {{{{{m.group(1)}}}}} in {origin}")
+        return values[m.group(1)]
+    return token_re.sub(sub, text)
+
+def out_path(rel):
+    parts = [("." + p[4:]) if p.startswith("dot.") else p for p in rel.parts]
+    return dst_root.joinpath(*parts)
+
+written = 0
+for path in sorted(src_root.rglob("*")):
+    if path.is_dir() or path.name == ".DS_Store" or "__pycache__" in path.parts:
+        continue
+    rel = path.relative_to(src_root)
+    if rel.name == "env.deploy.example.tmpl":
+        tmpl = path.read_text()
+        for env, sub in (("staging", "staging."), ("production", "")):
+            extra = {
+                "ENV": env,
+                "FRONTEND_EXAMPLE": f"{sub}{tokens['PROD_DOMAIN']}",
+                "API_EXAMPLE": f"api.{sub}{tokens['PROD_DOMAIN']}" if sub else tokens["PROD_API_DOMAIN"],
+                "SERVER_EXAMPLE": f"{env}.{tokens['PROD_DOMAIN']}",
+            }
+            (dst_root / f"env.{env}.example").write_text(render(tmpl, extra, str(rel)))
+            written += 1
+        continue
+    dst = out_path(rel)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.name.endswith(".tmpl"):
+        dst = dst.with_name(dst.name[:-5])
+        dst.write_text(render(path.read_text(), origin=str(rel)))
+    else:
+        shutil.copyfile(path, dst)
+    mode = path.stat().st_mode
+    if mode & stat.S_IXUSR:
+        dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    written += 1
+print(f"   {written} files written")
+PY
+
+cd "$TARGET"
+chmod +x bin/kamal_deploy bin/ops bin/env-check bin/dev bin/dev-stop bin/dev-docker bin/dev-logs bin/restart \
+    bin/provision_deploy_hosts bin/test_deploy_scripts
+
+# ---------------------------------------------------------------------------
+# 3. Sidekiq queue configs per role (contract: a role consumes ONLY its listed queues)
+# ---------------------------------------------------------------------------
+mkdir -p apps/api/config
+queues_for_role() {
+    case "$1" in
+        worker-light) printf '  - [critical, 4]\n  - [mailers, 2]\n  - [default, 2]\n' ;;
+        worker-heavy) printf '  - [heavy, 1]\n' ;;
+        *)            printf '  - [critical, 4]\n  - [mailers, 2]\n  - [default, 2]\n  - [heavy, 1]\n' ;;
+    esac
+}
+{
+    echo "# Local development (bin/dev, docker compose): one process consumes every queue."
+    echo "concurrency: <%= ENV.fetch(\"SIDEKIQ_CONCURRENCY\", 5) %>"
+    echo "queues:"
+    printf '  - [critical, 4]\n  - [mailers, 2]\n  - [default, 2]\n  - [heavy, 1]\n'
+} > apps/api/config/sidekiq.yml
+for r in $WORKERS; do
+    f="apps/api/config/sidekiq_$(echo "$r" | tr '-' '_').yml"
+    conc=5; [ "$r" = "worker-heavy" ] && conc=2
+    {
+        echo "# Kamal role '${r}' (bin/kamal_deploy runs: bundle exec sidekiq -C config/$(basename "$f"))."
+        echo "# Contract: this role consumes ONLY these queues. Every job must use a queue listed"
+        echo "# in some role file, or it will never run in production."
+        echo "concurrency: <%= ENV.fetch(\"SIDEKIQ_CONCURRENCY\", ${conc}) %>"
+        echo "queues:"
+        queues_for_role "$r"
+    } > "$f"
+done
+
+# ---------------------------------------------------------------------------
+# 4. Patch generated Rails files (idempotent)
+# ---------------------------------------------------------------------------
+if [ -f apps/api/config/application.rb ]; then
+    step "Patching Rails config (Sidekiq adapter, SSL toggle, storage service, mailer)"
+    grep -q "queue_adapter = :sidekiq" apps/api/config/application.rb || \
+        perl -0pi -e 's/(\n(\s*)config\.api_only = true\n)/$1$2config.active_job.queue_adapter = :sidekiq\n/' apps/api/config/application.rb
+    prod=apps/api/config/environments/production.rb
+    if [ -f "$prod" ]; then
+        perl -pi -e 's/^(\s*)config\.force_ssl = true/$1config.force_ssl = ENV["RAILS_DISABLE_SSL"] != "true"/; s/^(\s*)config\.assume_ssl = true/$1config.assume_ssl = ENV["RAILS_DISABLE_SSL"] != "true"/; s/^(\s*)config\.active_storage\.service = :local/$1config.active_storage.service = ENV.fetch("ACTIVE_STORAGE_SERVICE", "local").to_sym/; s/^(\s*)config\.active_job\.queue_adapter = :\w+/$1config.active_job.queue_adapter = :sidekiq/' "$prod"
+    fi
+    cat > apps/api/config/initializers/mailer.rb <<'RUBY'
+# SMTP settings from env (config/deploy/env.manifest). Without SMTP_HOST, Rails defaults apply.
+ActiveSupport.on_load(:action_mailer) do
+  if ENV["SMTP_HOST"].present? && !Rails.env.test?
+    self.delivery_method = :smtp
+    self.smtp_settings = {
+      address: ENV["SMTP_HOST"],
+      port: ENV.fetch("SMTP_PORT", 587).to_i,
+      domain: ENV["SMTP_DOMAIN"],
+      user_name: ENV["SMTP_USERNAME"],
+      password: ENV["SMTP_PASSWORD"],
+      authentication: ENV["SMTP_USERNAME"].present? ? :plain : nil,
+      enable_starttls_auto: true
+    }.compact
+  end
+  if ENV["FRONTEND_URL"].present?
+    uri = URI.parse(ENV["FRONTEND_URL"])
+    self.default_url_options = { host: uri.host, protocol: uri.scheme, port: uri.port }.compact
+  end
+  self.default_options = { from: ENV.fetch("SMTP_FROM", "noreply@localhost") }
+end
+RUBY
+fi
+
+# ---------------------------------------------------------------------------
+# 5. Local env + generated-file sync
+# ---------------------------------------------------------------------------
+[ -f .env.local ] || cp env.development.example .env.local
+step "Syncing NEXT_PUBLIC ARG block from env.manifest"
+bin/env-check --fix || warn "env-check reported problems (see above)"
+
+if [ "$SKIP_TESTS" != true ]; then
+    step "Running bin/test_deploy_scripts"
+    bin/test_deploy_scripts
+fi
+
+if [ "$DO_GIT" = true ] && [ ! -d .git ]; then
+    step "git init"
+    git init -q && git add -A && git commit -q -m "Scaffold ${NAME} (rails-next-project-setup ${VERSION})" && ok "initial commit created"
+fi
+
+echo ""
+ok "${NAME} created at ${TARGET}"
+cat <<EOF
+
+Next steps
+  cd ${TARGET}
+  bin/dev                                   # local: web http://${DEV_DOMAIN}:${WEB_PORT}, API :${API_PORT}
+  cp env.staging.example .env.staging       # fill in secrets (or mount via 1Password)
+  bin/kamal_deploy deploy staging --server <staging-host>
+
+  New env var?  one line in config/deploy/env.manifest, then bin/env-check
+  Docs          README.md, AGENTS.md, DOCUMENTATION/04-DEPLOYMENT/using-kamal-deploy.md
+EOF

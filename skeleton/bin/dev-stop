@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Stop processes started by bin/dev. Only touches THIS project: PID files in tmp/pids and
+# listeners on this project's dev ports (never `pkill rails` across the whole machine).
+#   bin/dev-stop            stop app processes (Postgres/Redis keep running)
+#   bin/dev-stop --all      also stop the docker compose data services
+
+set -eo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+cd "$REPO_ROOT"
+load_project_config
+
+info "🛑 Stopping ${APP_NAME} dev processes"
+for name in nextjs sidekiq rails; do
+    pid_file="tmp/pids/${name}.pid"
+    [ -f "$pid_file" ] || continue
+    pid="$(cat "$pid_file")"
+    if kill -0 "$pid" 2>/dev/null; then
+        # Kill the process group so child processes (next-server, puma workers) go too.
+        pkill -TERM -P "$pid" 2>/dev/null || true
+        kill -TERM "$pid" 2>/dev/null || true
+        for _ in 1 2 3 4 5; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+        kill -9 "$pid" 2>/dev/null || true
+        ok "$name stopped"
+    fi
+    rm -f "$pid_file"
+done
+
+for port in "${DEV_API_PORT:-8081}" "${DEV_WEB_PORT:-8080}"; do
+    pids="$(lsof -ti:"$port" -sTCP:LISTEN 2>/dev/null || true)"
+    if [ -n "$pids" ]; then
+        warn "port $port still held by pid(s) $(echo "$pids" | tr '\n' ' ')— stopping"
+        echo "$pids" | xargs kill 2>/dev/null || true
+    fi
+done
+
+if [ "${1:-}" = "--all" ] && [ "${DEV_DATA_SERVICES:-docker}" = "docker" ]; then
+    docker compose stop postgres redis
+fi
+ok "Stopped"

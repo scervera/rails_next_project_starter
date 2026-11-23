@@ -1,0 +1,20 @@
+# Connection strings come from the environment:
+#   development  DATABASE_URL from .env.local (loaded by dotenv-rails)
+#   test         TEST_DATABASE_URL, or DATABASE_URL in CI (dotenv does not load .env.local in test)
+#   deployed     DATABASE_URL derived by bin/kamal_deploy and delivered as a Kamal SECRET
+default: &default
+  adapter: postgresql
+  encoding: unicode
+  pool: <%= ENV.fetch("RAILS_MAX_THREADS", 5).to_i + ENV.fetch("SIDEKIQ_CONCURRENCY", 0).to_i %>
+
+development:
+  <<: *default
+  url: <%= ENV.fetch("DATABASE_URL", "postgresql://postgres:postgres@127.0.0.1:5432/{{APP_DB_PREFIX}}_development") %>
+
+test:
+  <<: *default
+  url: <%= ENV.fetch("TEST_DATABASE_URL", "postgresql://postgres:postgres@127.0.0.1:5432/{{APP_DB_PREFIX}}_test") %>
+
+production:
+  <<: *default
+  url: <%= ENV["DATABASE_URL"] %>

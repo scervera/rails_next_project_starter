@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1.7
+# Next.js (standalone output) image. Build context is apps/web.
+#   docker build apps/web
+
+ARG NODE_VERSION={{NODE_VERSION}}
+
+FROM node:${NODE_VERSION}-alpine AS deps
+WORKDIR /app
+COPY package.json package-lock.json* ./
+RUN npm ci
+
+FROM node:${NODE_VERSION}-alpine AS build
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
+COPY . .
+
+# NEXT_PUBLIC_* values are inlined into the bundle at build time. ARGs are visible as env
+# vars to the RUN below. The list is generated from config/deploy/env.manifest (web:public).
+# >>> env-manifest:web-public (managed by bin/env-check --fix; do not edit by hand)
+# <<< env-manifest:web-public
+
+ENV NEXT_TELEMETRY_DISABLED=1
+RUN npm run build
+
+FROM node:${NODE_VERSION}-alpine AS production
+WORKDIR /app
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=80 HOSTNAME=0.0.0.0
+
+RUN addgroup --system --gid 1001 nodejs && adduser --system --uid 1001 nextjs
+
+COPY --from=build --chown=nextjs:nodejs /app/.next/standalone ./
+COPY --from=build --chown=nextjs:nodejs /app/.next/static ./.next/static
+COPY --from=build --chown=nextjs:nodejs /app/public ./public
+# Mount point for the bounded tmpfs cache configured in config/deploy.yml.template.
+RUN mkdir -p /app/.next/cache && chown nextjs:nodejs /app/.next/cache
+
+USER nextjs
+EXPOSE 80
+CMD ["node", "server.js"]

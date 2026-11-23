@@ -1,0 +1,94 @@
+# Kamal 2 TEMPLATE for the Rails API - rendered by bin/kamal_deploy into
+# config/deploy.<environment>.yml (gitignored). Never hand-edit the generated file.
+#
+#   ${VAR}            project.env + .env.<environment> values (envsubst, explicit allow-list)
+#   __PLACEHOLDER__   blocks generated from env.manifest and host lists
+#
+# New env var? Add ONE line to config/deploy/env.manifest - not here.
+# Rendered: ${GENERATION_DATE} for ${DEPLOY_ENVIRONMENT}
+
+service: ${API_SERVICE}
+image: ${REGISTRY_NAMESPACE}/${API_IMAGE_NAME}
+
+# Old containers/images kept for `bin/kamal_deploy rollback` (RETAIN_CONTAINERS, default 3).
+retain_containers: ${RETAIN_CONTAINERS}
+
+ssh:
+  user: ${SSH_USER}
+  port: "${SSH_PORT}"
+__SSH_KEYS_YAML__
+
+deploy_timeout: 120
+
+# web (+ each Sidekiq role in API_WORKER_ROLES); hosts from --server or API_<ROLE>_HOSTS.
+__API_SERVERS_YAML__
+
+proxy:
+  host: ${API_DOMAIN}
+__PROXY_SSL_YAML__
+  app_port: 3000
+  response_timeout: 300
+  buffering:
+    requests: true
+    responses: true
+    max_request_body: 104857600   # 100 MB (Cloudflare free/pro also caps bodies at 100 MB)
+  healthcheck:
+    path: /health                 # served by HealthMiddleware ahead of force_ssl / routing
+    interval: 10
+    timeout: 10
+
+registry:
+  server: ${REGISTRY_SERVER}
+  username: ${REGISTRY_USERNAME}
+  password:
+    - KAMAL_REGISTRY_PASSWORD
+
+# Build context is the repo root so the image can include shared repo files.
+builder:
+  arch: ${BUILD_ARCH}
+  context: ../..
+  dockerfile: Dockerfile
+
+logging:
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+# Generated from config/deploy/env.manifest (api:secret -> secret, api:clear -> clear).
+# DATABASE_URL is always a secret: it embeds POSTGRES_PASSWORD.
+__API_ENV_YAML__
+
+accessories:
+  postgres:
+    # Pin a major version. postgres:18+ moved PGDATA; change the directory mapping if you upgrade.
+    image: ${POSTGRES_IMAGE}
+    host: __API_POSTGRES_HOST__
+    # Single-server: loopback only. Multi-server: restrict 5432 to the private network/firewall.
+    port: "__API_POSTGRES_PORT_BIND__"
+    env:
+      clear:
+        POSTGRES_DB: ${DATABASE_NAME}
+        POSTGRES_USER: postgres
+      secret:
+        - POSTGRES_PASSWORD
+    directories:
+      - postgres_data:/var/lib/postgresql/data
+    options:
+      log-driver: json-file
+      log-opt:
+        - max-size=10m
+        - max-file=3
+
+  redis:
+    image: ${REDIS_IMAGE}
+    host: __API_REDIS_HOST__
+    port: "__API_REDIS_PORT_BIND__"
+    cmd: redis-server --appendonly yes
+    directories:
+      - redis_data:/data
+    options:
+      log-driver: json-file
+      log-opt:
+        - max-size=10m
+        - max-file=3

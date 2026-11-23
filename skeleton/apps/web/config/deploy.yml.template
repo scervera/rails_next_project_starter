@@ -1,0 +1,65 @@
+# Kamal 2 TEMPLATE for the Next.js web app - rendered by bin/kamal_deploy into
+# config/deploy.<environment>.yml (gitignored). Never hand-edit the generated file.
+#
+# New NEXT_PUBLIC_* var? Add it to config/deploy/env.manifest as web:public, then run
+# `bin/env-check --fix` (updates the Dockerfile ARG block). It is baked in at BUILD time,
+# so changing it requires an image rebuild, not just a config regenerate.
+# Rendered: ${GENERATION_DATE} for ${DEPLOY_ENVIRONMENT}
+
+service: ${WEB_SERVICE}
+image: ${REGISTRY_NAMESPACE}/${WEB_IMAGE_NAME}
+
+retain_containers: ${RETAIN_CONTAINERS}
+
+ssh:
+  user: ${SSH_USER}
+  port: "${SSH_PORT}"
+__SSH_KEYS_YAML__
+
+servers:
+  web:
+    hosts:
+__FRONTEND_WEB_HOSTS_YAML__
+    cmd: node server.js
+    options:
+      # Keep the Next.js cache off the container overlay (it grows without bound otherwise).
+      tmpfs:
+        - "/app/.next/cache:rw,noexec,nosuid,size=512m,uid=1001,gid=1001"
+        - "/tmp:rw,noexec,nosuid,size=64m,mode=1777"
+
+proxy:
+  # FRONTEND_DOMAIN, plus *.FRONTEND_DOMAIN when WILDCARD_SUBDOMAINS=true (tenant subdomains;
+  # requires a wildcard certificate, i.e. SSL_MODE=cloudflare_origin).
+  hosts:
+__PROXY_HOSTS_YAML__
+__PROXY_SSL_YAML__
+  app_port: 80
+  response_timeout: 120
+  buffering:
+    requests: true
+    responses: true
+  healthcheck:
+    path: /api/health
+    interval: 10
+    timeout: 10
+
+registry:
+  server: ${REGISTRY_SERVER}
+  username: ${REGISTRY_USERNAME}
+  password:
+    - KAMAL_REGISTRY_PASSWORD
+
+builder:
+  arch: ${BUILD_ARCH}
+  context: .
+  dockerfile: Dockerfile
+__WEB_BUILD_ARGS_YAML__
+
+# web:public vars are passed both as build args (inlined by Next.js) and runtime env.
+__WEB_ENV_YAML__
+
+logging:
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"

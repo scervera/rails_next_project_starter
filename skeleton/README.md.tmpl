@@ -1,0 +1,54 @@
+# {{APP_NAME}}
+
+Rails API (`apps/api`) + Next.js (`apps/web`), deployed with Kamal.
+
+## Quick start
+
+```bash
+bin/dev            # Postgres + Redis ({{DEV_DATA_SERVICES}}), Rails :{{DEV_API_PORT}}, Sidekiq, Next.js :{{DEV_WEB_PORT}}
+bin/dev-stop       # stop
+```
+
+Web: http://{{DEV_BASE_DOMAIN}}:{{DEV_WEB_PORT}} · API health: http://{{DEV_API_HOST}}:{{DEV_API_PORT}}/health
+
+`bin/dev` creates `.env.local` from `env.development.example` on first run and copies it into both apps on every start.
+
+## Deploy
+
+```bash
+cp env.staging.example .env.staging          # fill in values (or mount via 1Password Environments)
+bin/kamal_deploy deploy staging --server staging-host.example.com
+```
+
+`--server` is required for single-server deploys. Omit it only when the env file lists every host
+(`API_WEB_HOSTS`, one `API_<ROLE>_HOSTS` per Sidekiq role, `API_POSTGRES_HOST`, `API_REDIS_HOST`,
+`FRONTEND_WEB_HOSTS`). Production asks you to type the environment name before deploying.
+
+| Need | Command |
+|------|---------|
+| Preview generated Kamal config | `bin/kamal_deploy generate <env> --server <host>` |
+| Deploy only API / only web | `... deploy <env> --api` / `--web` |
+| Roll back | `bin/kamal_deploy rollback <env>` or `--list` |
+| Free disk on hosts | `bin/kamal_deploy prune <env>` |
+| Host OS setup (journald caps, metrics) | `bin/kamal_deploy provision-hosts <env>` |
+| Rails console / logs | `bin/ops console <env>` / `bin/ops logs <env> api -f` |
+| Backup / restore DB | `bin/ops db-backup <env>` / `bin/ops db-restore <env> <file>` |
+
+## Environment variables
+
+Every deployed variable is declared once in [`config/deploy/env.manifest`](config/deploy/env.manifest).
+`bin/kamal_deploy` renders Kamal YAML and secrets from it; `bin/env-check` verifies the wiring
+(env templates, the web Dockerfile's `NEXT_PUBLIC_*` build args, and `ENV[...]` reads in code).
+
+## Layout
+
+```
+apps/api/                 Rails API (engines in apps/api/engines/)
+apps/web/                 Next.js
+bin/                      dev, deploy and ops scripts (project-agnostic)
+config/deploy/            project.env (identity) + env.manifest (env var wiring)
+env.*.example             env templates (committed, no secrets)
+DOCUMENTATION/            docs
+```
+
+Generated with `rails-next-project-setup` on {{GENERATED_ON}}.

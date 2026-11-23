@@ -1,0 +1,72 @@
+# AGENTS.md — project context for AI coding agents
+
+Single source of truth for Claude Code, Cursor and other agents. Prefer linking to `DOCUMENTATION/` over inventing conventions.
+
+## Overview
+
+**{{APP_NAME}}** is a monorepo: `apps/api` (Rails API) + `apps/web` (Next.js). Deployed with Kamal to Docker hosts.
+
+## Stack
+
+| Layer | Choice |
+|-------|--------|
+| API | Ruby on Rails (API mode), Puma |
+| Domain logic | Rails engines under `apps/api/engines/` (path gems) |
+| DB / jobs | PostgreSQL (`{{POSTGRES_IMAGE}}`), Redis, Sidekiq |
+| Web | Next.js App Router, TypeScript, Tailwind CSS |
+| Deploy | Kamal 2 + Docker via `bin/kamal_deploy` |
+
+## Commands
+
+### Dev (repo root)
+
+| Task | Command |
+|------|---------|
+| Host dev (API `:{{DEV_API_PORT}}`, web `:{{DEV_WEB_PORT}}`, Sidekiq) | `bin/dev` (`-v` streams output) |
+| Stop / restart | `bin/dev-stop` / `bin/restart` |
+| Follow logs | `bin/dev-logs [rails\|sidekiq\|nextjs]` |
+| Full stack from production Dockerfiles | `bin/dev-docker` / `bin/dev-docker down` |
+| Env template | `env.development.example` → root `.env.local` (synced into apps by `bin/dev`) |
+
+### API (`cd apps/api`)
+
+| Task | Command |
+|------|---------|
+| Migrate / seed | `bin/rails db:migrate` / `bin/rails db:seed` |
+| Test | `bundle exec rspec` |
+| Lint | `bundle exec rubocop` |
+
+### Web (`cd apps/web`)
+
+| Task | Command |
+|------|---------|
+| Dev / build | `npm run dev` / `npm run build` |
+| Lint | `npm run lint` |
+
+### Deploy and operate
+
+| Task | Command |
+|------|---------|
+| Deploy | `bin/kamal_deploy deploy <env> --server <host>` (or multi-server from env file) |
+| Generate configs only | `bin/kamal_deploy generate <env> --server <host>` |
+| Roll back | `bin/kamal_deploy rollback <env> [--list]` |
+| Console / logs / migrate | `bin/ops console <env>` · `bin/ops logs <env> api -f` · `bin/ops migrate <env>` |
+| DB backup | `bin/ops db-backup <env>` |
+| Env wiring check | `bin/env-check` (`--fix` syncs the web Dockerfile) |
+| Deploy tooling tests | `bin/test_deploy_scripts` |
+
+Details: `DOCUMENTATION/04-DEPLOYMENT/using-kamal-deploy.md`, `DOCUMENTATION/05-OPERATIONS/operations-runbook.md`.
+
+## Conventions
+
+- **New env vars**: add ONE line to `config/deploy/env.manifest` (target `api:secret`, `api:clear`, `web:public`, `web:clear` or `web:secret`), add the value to `env.*.example` (empty for secrets), run `bin/env-check --fix`. `NEXT_PUBLIC_*` needs a web image rebuild. Never edit generated `apps/*/config/deploy.<env>.yml`. See `DOCUMENTATION/03-DEVELOPMENT/adding-environment-variables.md`.
+- **`DATABASE_URL` is a secret** (it embeds the DB password). `bin/kamal_deploy` derives it and refuses to render it into YAML.
+- **Sidekiq queues**: a job's queue must be listed in a role file (`apps/api/config/sidekiq_<role>.yml`) or it never runs in production.
+- **bin/ is project-agnostic**: project identity lives in `config/deploy/project.env`. Do not hard-code names, domains or env lists in scripts; upgrades come from `rails-next-project-setup --scripts-only`.
+- **Docs**: product/dev docs in `DOCUMENTATION/**/*.md` (kebab-case); index in `DOCUMENTATION/00-OVERVIEW/index.md`.
+
+## Do not touch
+
+- Generated: `apps/*/config/deploy.yml`, `apps/*/config/deploy.<env>.yml`, `apps/*/.kamal/` — regenerate via `bin/kamal_deploy generate`.
+- Secrets: `.env*` (except `env.*.example`), `apps/api/config/master.key`, `*.pem`, `backups/`.
+- Build output: `apps/web/.next`, `tmp/`, `coverage/`.

@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Idempotent OS provisioning for Kamal deploy hosts (not an app deploy, never prunes Docker):
+#   - caps journald at 200M / 7 days
+#   - installs Grafana Alloy for host metrics when GRAFANA_CLOUD_PROM_REMOTE_WRITE_* are set
+#
+# Normally invoked via:  bin/kamal_deploy provision-hosts <environment> [--check|--force]
+# Direct usage:          bin/provision_deploy_hosts [--check] [--force] host1 [host2 ...]
+#
+# Expects (exported by kamal_deploy): SSH_USER SSH_PORT SSH_KEY_PATH DEPLOY_ENVIRONMENT,
+# the API_*_HOSTS / API_POSTGRES_HOST / API_REDIS_HOST / FRONTEND_WEB_HOSTS host lists,
+# and APP_SLUG / HOST_CONFIG_DIR / API_WORKER_ROLES from config/deploy/project.env.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+# shellcheck source=lib/host_provisioning.sh
+source "${SCRIPT_DIR}/lib/host_provisioning.sh"
+
+[ -n "${APP_SLUG:-}" ] || load_project_config
+
+CHECK_ONLY=false
+FORCE=false
+while [ "${1:-}" = "--check" ] || [ "${1:-}" = "--force" ]; do
+    [ "$1" = "--check" ] && CHECK_ONLY=true || FORCE=true
+    shift
+done
+[ "$#" -ge 1 ] || { echo "Usage: $0 [--check] [--force] <host> [host...]" >&2; exit 1; }
+
+DEPLOY_ENVIRONMENT="${DEPLOY_ENVIRONMENT:-production}"
+MARKER="$(host_provision_marker)"
+DROPIN_NAME="${APP_SLUG}.conf"
+
+remote_write_file() {
+    local host="$1" dest="$2" mode="${3:-644}"
+    run_ssh_stream "$host" "mkdir -p \"$(dirname "$dest")\"; cat > \"$dest\"; chmod $mode \"$dest\""
+}
+
+b64() { printf '%s' "$1" | openssl base64 -A 2>/dev/null || printf '%s' "$1" | base64 | tr -d '\n'; }
+
+already_provisioned() {
+    [ "$(run_ssh "$1" "cat ${MARKER} 2>/dev/null")" = "$HOST_PROVISION_VERSION" ]
+}
+
+provision_journald() {
+    local host="$1"
+    journald_dropin_body | remote_write_file "$host" "/etc/systemd/journald.conf.d/${DROPIN_NAME}" 644
+    run_ssh_strict "$host" "systemctl restart systemd-journald 2>/dev/null || true; journalctl --vacuum-size=200M >/dev/null 2>&1 || true"
+}
+
+check_journald() {
+    run_ssh "$1" "grep -q SystemMaxUse=200M /etc/systemd/journald.conf.d/${DROPIN_NAME} 2>/dev/null && echo journald_present"
+}
+
+provision_host_alloy() {
+    local host="$1" role_csv="$2"
+    if ! metrics_credentials_present; then
+        echo "  skip host Alloy (set GRAFANA_CLOUD_PROM_REMOTE_WRITE_URL/USERNAME/PASSWORD)"
+        return 0
+    fi
+    local cfg_dir="${HOST_CONFIG_DIR}"
+    render_host_alloy_config | remote_write_file "$host" "${cfg_dir}/alloy/config.alloy" 600
+
+    # Secrets travel base64-encoded inside the heredoc so they never appear in argv / ps.
+    run_ssh_stream "$host" "bash -s" <<REMOTE
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+if ! command -v alloy >/dev/null 2>&1; then
+  mkdir -p /etc/apt/keyrings
+  wget -q -O /etc/apt/keyrings/grafana.asc https://apt.grafana.com/gpg.key
+  chmod 644 /etc/apt/keyrings/grafana.asc
+  echo 'deb [signed-by=/etc/apt/keyrings/grafana.asc] https://apt.grafana.com stable main' > /etc/apt/sources.list.d/grafana.list
+  apt-get update -qq
+  apt-get install -y -qq alloy
+fi
+mkdir -p ${cfg_dir}/alloy /etc/systemd/system/alloy.service.d
+umask 077
+{
+  printf 'GRAFANA_CLOUD_PROM_REMOTE_WRITE_URL=%s\n' "\$(echo '$(b64 "$GRAFANA_CLOUD_PROM_REMOTE_WRITE_URL")' | base64 -d)"
+  printf 'GRAFANA_CLOUD_PROM_REMOTE_WRITE_USERNAME=%s\n' "\$(echo '$(b64 "$GRAFANA_CLOUD_PROM_REMOTE_WRITE_USERNAME")' | base64 -d)"
+  printf 'GRAFANA_CLOUD_PROM_REMOTE_WRITE_PASSWORD=%s\n' "\$(echo '$(b64 "$GRAFANA_CLOUD_PROM_REMOTE_WRITE_PASSWORD")' | base64 -d)"
+  printf 'HOST_METRICS_ENVIRONMENT=%s\n' '${DEPLOY_ENVIRONMENT}'
+  printf 'HOST_METRICS_ROLE=%s\n' '${role_csv}'
+  printf 'HOST_METRICS_APP=%s\n' '${APP_SLUG}'
+} > ${cfg_dir}/alloy.env
+chmod 600 ${cfg_dir}/alloy.env
+cat > /etc/systemd/system/alloy.service.d/${DROPIN_NAME} <<'DROPIN'
+[Service]
+EnvironmentFile=${cfg_dir}/alloy.env
+Environment=CONFIG_FILE=${cfg_dir}/alloy/config.alloy
+DROPIN
+systemctl daemon-reload
+systemctl enable --now alloy
+systemctl restart alloy
+echo alloy_ok
+REMOTE
+}
+
+check_host_alloy() {
+    metrics_credentials_present || { echo "alloy_skipped"; return 0; }
+    run_ssh "$1" "systemctl is-active --quiet alloy && test -f ${HOST_CONFIG_DIR}/alloy/config.alloy && echo alloy_present"
+}
+
+status=0
+while IFS= read -r host; do
+    [ -z "$host" ] && continue
+    role_csv="$(host_roles_csv "$host")"
+    echo "[$host] roles=${role_csv}"
+    if [ "$CHECK_ONLY" = "true" ]; then
+        if check_journald "$host" | grep -q journald_present; then echo "  OK journald"; else echo "  FAIL journald drop-in missing"; status=1; fi
+        alloy_state="$(check_host_alloy "$host")"
+        echo "  alloy: ${alloy_state:-missing}"
+        if metrics_credentials_present && ! echo "$alloy_state" | grep -q alloy_present; then status=1; fi
+        echo "  provision-version: $(run_ssh "$host" "cat ${MARKER} 2>/dev/null || echo missing")"
+        continue
+    fi
+    if [ "$FORCE" != "true" ] && already_provisioned "$host"; then
+        echo "  already at host-provision-version ${HOST_PROVISION_VERSION} (pass --force to reapply)"
+        continue
+    fi
+    provision_journald "$host" && echo "  journald capped at 200M / 7d"
+    provision_host_alloy "$host" "$role_csv" || { echo "  WARN host Alloy install failed"; status=1; }
+    run_ssh_strict "$host" "mkdir -p ${HOST_CONFIG_DIR} && echo ${HOST_PROVISION_VERSION} > ${MARKER}"
+    echo "  marker ${HOST_PROVISION_VERSION}"
+done < <(dedupe_hosts "$@")
+
+exit "$status"

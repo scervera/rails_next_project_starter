@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Host development: Postgres + Redis, Rails API, Sidekiq, Next.js.
+#   bin/dev            start (logs in tmp/logs/)
+#   bin/dev -v         start with output in this terminal as well
+#   bin/dev-stop       stop     bin/restart   stop + start     bin/dev-logs   follow logs
+
+set -eo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+cd "$REPO_ROOT"
+load_project_config
+
+VERBOSE=false
+case "${1:-}" in -v|--verbose|--show-console) VERBOSE=true ;; esac
+
+API_PORT="${DEV_API_PORT:-8081}"
+WEB_PORT="${DEV_WEB_PORT:-8080}"
+BASE="${DEV_BASE_DOMAIN:-localhost}"
+PID_DIR="${REPO_ROOT}/tmp/pids"
+LOG_DIR="${REPO_ROOT}/tmp/logs"
+mkdir -p "$PID_DIR" "$LOG_DIR"
+
+info "🚀 ${APP_NAME} — local development"
+
+# --- env: root .env.local is the single source, copied into each app ------------------
+if [ ! -f .env.local ]; then
+    cp env.development.example .env.local
+    warn "Created .env.local from env.development.example — review it."
+fi
+for app in api web; do
+    if ! cmp -s .env.local "apps/${app}/.env.local" 2>/dev/null; then
+        cp .env.local "apps/${app}/.env.local"
+        info "   synced .env.local -> apps/${app}/.env.local"
+    fi
+done
+
+# --- data services -------------------------------------------------------------------
+port_open() { (echo > "/dev/tcp/127.0.0.1/$1") >/dev/null 2>&1; }
+
+case "${DEV_DATA_SERVICES:-docker}" in
+    docker)
+        require_cmd docker
+        if port_open 5432 && [ -z "$(docker compose ps -q postgres 2>/dev/null)" ]; then
+            warn "Port 5432 is already used by a Postgres outside docker compose (Homebrew?)."
+            echo "   bin/dev will use it. Make DATABASE_URL in .env.local match it, or set DEV_DATA_SERVICES=brew." >&2
+        fi
+        if ! port_open 5432 || ! port_open 6379; then
+            info "🐳 Starting Postgres + Redis (docker compose)"
+            docker compose up -d postgres redis
+        fi
+        ;;
+    brew)
+        require_cmd brew
+        brew services list | grep -qE '^postgresql.*started' || brew services start "$(brew list --formula | grep -E '^postgresql@' | sort -V | tail -1)"
+        brew services list | grep -qE '^redis.*started' || brew services start redis
+        ;;
+    *) die "DEV_DATA_SERVICES must be docker or brew" ;;
+esac
+for i in $(seq 1 30); do port_open 5432 && port_open 6379 && break; sleep 1; done
+port_open 5432 || die "Postgres is not listening on 5432"
+port_open 6379 || die "Redis is not listening on 6379"
+ok "Postgres + Redis up"
+
+# --- processes ---------------------------------------------------------------------------
+stop_pidfile() {
+    local pid_file="${PID_DIR}/$1.pid" pid
+    [ -f "$pid_file" ] || return 0
+    pid="$(cat "$pid_file")"
+    kill "$pid" 2>/dev/null && sleep 1
+    kill -9 "$pid" 2>/dev/null || true
+    rm -f "$pid_file"
+}
+
+# start NAME DIR PORT(or -) COMMAND...
+start() {
+    local name="$1" dir="$2" port="$3"; shift 3
+    local log="${LOG_DIR}/${name}.log" pid i
+    stop_pidfile "$name"
+    if [ "$port" != "-" ] && port_open "$port"; then
+        die "port $port is busy (not started by bin/dev). Free it: lsof -ti:$port | xargs kill"
+    fi
+    if [ "$port" = "-" ]; then info "▶️  ${name}"; else info "▶️  ${name} (:${port})"; fi
+    : > "$log"
+    if [ "$VERBOSE" = true ]; then
+        ( cd "$dir" && exec "$@" ) > >(tee -a "$log") 2>&1 &
+    else
+        ( cd "$dir" && exec "$@" ) >> "$log" 2>&1 &
+    fi
+    pid=$!
+    echo "$pid" > "${PID_DIR}/${name}.pid"
+    for i in $(seq 1 60); do
+        kill -0 "$pid" 2>/dev/null || { tail -60 "$log"; die "${name} exited during startup (log: ${log#"$REPO_ROOT"/})"; }
+        if [ "$port" = "-" ] || port_open "$port"; then ok "${name} running (pid ${pid})"; return 0; fi
+        sleep 1
+    done
+    tail -60 "$log"
+    die "${name} did not open port ${port} within 60s"
+}
+
+info "🗄️  Preparing database"
+( cd apps/api && bin/rails db:prepare ) >> "${LOG_DIR}/rails.log" 2>&1 || { tail -40 "${LOG_DIR}/rails.log"; die "db:prepare failed"; }
+
+# macOS: Puma/Sidekiq forking can crash without this.
+export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
+start rails apps/api "$API_PORT" bundle exec rails server -p "$API_PORT" -b 0.0.0.0
+if [ -n "${API_WORKER_ROLES:-}" ]; then
+    start sidekiq apps/api - bundle exec sidekiq -C config/sidekiq.yml
+fi
+start nextjs apps/web "$WEB_PORT" npm run dev -- --port "$WEB_PORT"
+
+api_host="localhost"
+[ "$BASE" != "localhost" ] && api_host="api.${BASE}"
+echo ""
+ok "Development environment running"
+echo "   Web:  http://${BASE}:${WEB_PORT}"
+echo "   API:  http://${api_host}:${API_PORT}/health"
+if [ "$BASE" != "localhost" ]; then
+    echo ""
+    echo "   /etc/hosts needs: 127.0.0.1 ${BASE} api.${BASE}  (plus any tenant subdomains)"
+fi
+echo "   Logs: bin/dev-logs [rails|sidekiq|nextjs]     Stop: bin/dev-stop"
+if [ "$VERBOSE" = true ]; then
+    info "Streaming output (Ctrl+C detaches; processes keep running — use bin/dev-stop)."
+    wait
+fi

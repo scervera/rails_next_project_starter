@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Verify every environment variable is wired end to end.
+
+  bin/env-check            report problems (exit 1 on errors)
+  bin/env-check --fix      also rewrite the managed NEXT_PUBLIC ARG block in apps/web/Dockerfile
+  bin/env-check --strict   treat warnings as errors (use in CI)
+
+Checks
+  1. config/deploy/env.manifest parses; NEXT_PUBLIC_* vars are web:public (and vice versa).
+  2. apps/web/Dockerfile declares exactly the web:public vars (ARG block between markers).
+  3. Deploy env templates (env.*.example except development/test) mention every manifest
+     var that has no default, and every `required` one uncommented.
+  4. Vars set in those templates but not in the manifest never reach containers -> warn.
+  5. Code reads (ENV["X"] / ENV.fetch("X") in apps/api, process.env.X in apps/web) that are
+     not declared in the manifest -> warn (they will be empty in production).
+"""
+
+import os
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "bin" / "lib"))
+from deploy_helpers import read_manifest  # noqa: E402
+
+MANIFEST = ROOT / "config" / "deploy" / "env.manifest"
+WEB_DOCKERFILE = ROOT / "apps" / "web" / "Dockerfile"
+BLOCK_START = "# >>> env-manifest:web-public (managed by bin/env-check --fix; do not edit by hand)"
+BLOCK_END = "# <<< env-manifest:web-public"
+
+# Derived by bin/kamal_deploy; never expected in env templates.
+DERIVED = {"DATABASE_URL", "REDIS_URL", "API_URL", "FRONTEND_URL"}
+
+# Read by bin/kamal_deploy itself (targets, registry, TLS, hosts) — not container env.
+DEPLOY_TOOLING = {
+    "DEPLOY_ENVIRONMENT", "SERVER_HOST", "SSH_USER", "SSH_PORT", "SSH_KEY_PATH",
+    "API_POSTGRES_HOST", "API_REDIS_HOST", "FRONTEND_WEB_HOSTS",
+    "FRONTEND_DOMAIN", "API_DOMAIN", "WILDCARD_SUBDOMAINS", "SSL_MODE",
+    "CLOUDFLARE_CERTIFICATE_PEM", "CLOUDFLARE_PRIVATE_KEY_PEM",
+    "REGISTRY_SERVER", "REGISTRY_NAMESPACE", "REGISTRY_USERNAME", "KAMAL_REGISTRY_TOKEN",
+    "KAMAL_REGISTRY_PASSWORD", "BUILD_ARCH", "RETAIN_CONTAINERS", "POSTGRES_PASSWORD",
+    "DATABASE_NAME", "POSTGRES_IMAGE", "REDIS_IMAGE", "KAMAL_SKIP_BUILD_VERSION",
+    "KAMAL_DOCKER_TEMP_CONFIG", "GRAFANA_CLOUD_PROM_REMOTE_WRITE_URL",
+    "GRAFANA_CLOUD_PROM_REMOTE_WRITE_USERNAME", "GRAFANA_CLOUD_PROM_REMOTE_WRITE_PASSWORD",
+    "HOST_PROVISION_VERSION",
+}
+HOSTS_VAR_RE = re.compile(r"^API_[A-Z0-9_]+_HOSTS$")
+
+RUBY_ENV_RE = re.compile(r"""ENV(?:\.fetch\(\s*|\[\s*)["']([A-Z][A-Z0-9_]*)["']""")
+JS_ENV_RE = re.compile(r"""process\.env(?:\.([A-Z][A-Z0-9_]*)|\[\s*["']([A-Z][A-Z0-9_]*)["']\s*\])""")
+ASSIGN_RE = re.compile(r"^\s*(#\s*)?([A-Z][A-Z0-9_]*)=")
+
+errors, warnings = [], []
+
+
+def err(msg):
+    errors.append(msg)
+
+
+def warn(msg):
+    warnings.append(msg)
+
+
+def manifest_ignores():
+    ignored = set()
+    for line in MANIFEST.read_text().splitlines():
+        m = re.match(r"^#\s*env-check:\s*ignore\s+(.*)$", line.strip())
+        if m:
+            ignored.update(m.group(1).split())
+    return ignored
+
+
+def check_manifest(rows):
+    for row in rows:
+        name, targets = row["name"], row["targets"]
+        if name.startswith("NEXT_PUBLIC_") and targets != ["web:public"]:
+            err(f"{name}: NEXT_PUBLIC_* must be exactly web:public (Next.js inlines it at build time)")
+        if "web:public" in targets and not name.startswith("NEXT_PUBLIC_"):
+            err(f"{name}: web:public vars must start with NEXT_PUBLIC_ or Next.js will not expose them")
+
+
+def dockerfile_block(public):
+    lines = [BLOCK_START] + [f"ARG {n}" for n in public] + [BLOCK_END]
+    return "\n".join(lines)
+
+
+def check_dockerfile(public, fix):
+    if not WEB_DOCKERFILE.exists():
+        warn("apps/web/Dockerfile not found; skipping NEXT_PUBLIC ARG check")
+        return
+    text = WEB_DOCKERFILE.read_text()
+    pattern = re.compile(re.escape(BLOCK_START) + r".*?" + re.escape(BLOCK_END), re.S)
+    if not pattern.search(text):
+        err(f"apps/web/Dockerfile is missing the managed block:\n    {BLOCK_START}\n    ...\n    {BLOCK_END}")
+        return
+    declared = re.findall(r"^ARG\s+([A-Z0-9_]+)", pattern.search(text).group(0), re.M)
+    if declared == list(public):
+        return
+    if fix:
+        WEB_DOCKERFILE.write_text(pattern.sub(lambda _: dockerfile_block(public), text))
+        print("fixed: apps/web/Dockerfile NEXT_PUBLIC ARG block rewritten from env.manifest")
+    else:
+        missing = sorted(set(public) - set(declared))
+        extra = sorted(set(declared) - set(public))
+        err("apps/web/Dockerfile ARG block out of sync with env.manifest"
+            + (f"; missing {missing}" if missing else "") + (f"; extra {extra}" if extra else "")
+            + " (run bin/env-check --fix)")
+
+
+def env_templates():
+    for path in sorted(ROOT.glob("env.*.example")):
+        env = path.name[len("env."):-len(".example")]
+        if env not in ("development", "test"):
+            yield path
+
+
+def check_templates(rows, declared):
+    for path in env_templates():
+        set_vars, mentioned = set(), set()
+        for line in path.read_text().splitlines():
+            m = ASSIGN_RE.match(line)
+            if m:
+                mentioned.add(m.group(2))
+                if not m.group(1):
+                    set_vars.add(m.group(2))
+        for row in rows:
+            name = row["name"]
+            if name in DERIVED or name.startswith("NEXT_PUBLIC_") and row["default"] is not None:
+                continue
+            if row["required"] and row["default"] is None and name not in set_vars:
+                err(f"{path.name}: required {name} has no `{name}=` line")
+            elif row["default"] is None and name not in mentioned:
+                warn(f"{path.name}: {name} has no default and is not mentioned (add `# {name}=`)")
+        for name in sorted(set_vars - declared - DEPLOY_TOOLING):
+            if not HOSTS_VAR_RE.match(name):
+                warn(f"{path.name}: {name} is set but not in env.manifest — it will NOT reach any container")
+
+
+def scan_code(declared, rows, ignored):
+    targets = {r["name"]: r["targets"] for r in rows}
+    api = ROOT / "apps" / "api"
+    skip_parts = {"spec", "test", "vendor", "node_modules", "tmp", "log", "coverage", "dummy", ".next"}
+    reads = {}
+
+    def record(name, where):
+        reads.setdefault(name, set()).add(where)
+
+    if api.exists():
+        for sub in ("app", "config", "lib", "engines"):
+            for path in (api / sub).rglob("*") if (api / sub).exists() else []:
+                if not path.is_file() or path.suffix not in (".rb", ".yml", ".erb"):
+                    continue
+                rel = path.relative_to(ROOT)
+                if skip_parts & set(rel.parts) or path.name in ("development.rb", "test.rb") and "environments" in rel.parts:
+                    continue
+                if path.name.startswith("deploy.") or path.name.startswith("sidekiq"):
+                    continue
+                for m in RUBY_ENV_RE.finditer(path.read_text(errors="ignore")):
+                    record(m.group(1), ("api", str(rel)))
+    web = ROOT / "apps" / "web"
+    if web.exists():
+        files = list((web / "src").rglob("*")) if (web / "src").exists() else []
+        files += [p for p in web.glob("*.[tj]s") if p.is_file()] + [p for p in web.glob("*.mjs")]
+        for path in files:
+            if not path.is_file() or path.suffix not in (".ts", ".tsx", ".js", ".jsx", ".mjs"):
+                continue
+            rel = path.relative_to(ROOT)
+            if skip_parts & set(rel.parts):
+                continue
+            for m in JS_ENV_RE.finditer(path.read_text(errors="ignore")):
+                record(m.group(1) or m.group(2), ("web", str(rel)))
+
+    for name, places in sorted(reads.items()):
+        if name in ignored or name in DEPLOY_TOOLING:
+            continue
+        sides = {side for side, _ in places}
+        example = sorted(p for _, p in places)[0]
+        if name not in declared:
+            warn(f"{name} is read in {example} but not declared in env.manifest (empty in deployed containers)")
+            continue
+        t = targets[name]
+        if "api" in sides and not any(x.startswith("api:") for x in t):
+            warn(f"{name} is read by the API ({example}) but only targets {t}")
+        if "web" in sides and not any(x.startswith("web:") for x in t):
+            warn(f"{name} is read by the web app ({example}) but only targets {t}")
+
+
+def main(argv):
+    fix = "--fix" in argv
+    strict = "--strict" in argv
+    if not MANIFEST.exists():
+        print("config/deploy/env.manifest not found", file=sys.stderr)
+        return 1
+    try:
+        rows = read_manifest(str(MANIFEST))
+    except SystemExit as exc:
+        print(f"ERROR {exc}", file=sys.stderr)
+        return 1
+    declared = {r["name"] for r in rows}
+    public = [r["name"] for r in rows if "web:public" in r["targets"]]
+
+    check_manifest(rows)
+    check_dockerfile(public, fix)
+    check_templates(rows, declared)
+    scan_code(declared, rows, manifest_ignores())
+
+    for w in warnings:
+        print(f"WARN  {w}")
+    for e in errors:
+        print(f"ERROR {e}")
+    print(f"env-check: {len(rows)} manifest vars, {len(errors)} error(s), {len(warnings)} warning(s)")
+    if errors or (strict and warnings):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

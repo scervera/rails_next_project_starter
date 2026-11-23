@@ -1,0 +1,97 @@
+# {{APP_NAME}} — local Docker services.
+#
+#   docker compose up -d postgres redis      data services for host-dev (bin/dev does this)
+#   bin/dev-docker                           full stack from the production Dockerfiles
+#
+# Never used in deployed environments (Kamal runs those).
+
+name: {{APP_SLUG}}
+
+x-api-env: &api-env
+  RAILS_ENV: production
+  RAILS_MASTER_KEY: ${RAILS_MASTER_KEY:-}
+  DATABASE_URL: postgresql://postgres:postgres@postgres:5432/{{APP_DB_PREFIX}}_docker
+  REDIS_URL: redis://redis:6379/0
+  JWT_SECRET_KEY: docker-dev-only-jwt-secret
+  RAILS_LOG_TO_STDOUT: "1"
+  ACTIVE_STORAGE_SERVICE: local
+  FRONTEND_URL: http://localhost:${DOCKER_DEV_WEB_PORT:-{{DOCKER_DEV_WEB_PORT}}}
+  CORS_ALLOWED_ORIGINS: http://localhost:${DOCKER_DEV_WEB_PORT:-{{DOCKER_DEV_WEB_PORT}}}
+  # Production config forces SSL; plain HTTP locally.
+  RAILS_DISABLE_SSL: "true"
+
+services:
+  postgres:
+    image: {{POSTGRES_IMAGE}}
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: {{APP_DB_PREFIX}}_development
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    command: bash -lc "bin/rails db:prepare && bin/rails server -b 0.0.0.0 -p 3000"
+    environment: *api-env
+    ports:
+      - "127.0.0.1:${DOCKER_DEV_API_PORT:-{{DOCKER_DEV_API_PORT}}}:3000"
+    volumes:
+      - api_storage:/rails/storage
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  sidekiq:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    command: bundle exec sidekiq -C config/sidekiq.yml
+    environment: *api-env
+    volumes:
+      - api_storage:/rails/storage
+    depends_on:
+      api: { condition: service_started }
+
+  web:
+    profiles: ["app"]
+    build:
+      context: ./apps/web
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:${DOCKER_DEV_API_PORT:-{{DOCKER_DEV_API_PORT}}}
+        NEXT_PUBLIC_BASE_DOMAIN: localhost
+        NEXT_PUBLIC_APP_NAME: "{{APP_NAME}}"
+    environment:
+      API_INTERNAL_URL: http://api:3000
+    ports:
+      - "127.0.0.1:${DOCKER_DEV_WEB_PORT:-{{DOCKER_DEV_WEB_PORT}}}:80"
+    depends_on:
+      - api
+
+volumes:
+  postgres_data:
+  redis_data:
+  api_storage:
