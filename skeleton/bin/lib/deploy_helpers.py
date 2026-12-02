@@ -15,6 +15,7 @@ Subcommands:
   dotenv VAR...                Print dotenv lines for Kamal secrets files (values from the environment).
   leak-check FILE VAR...       Exit 1 if any listed variable's value appears in FILE.
   uri-encode VALUE             Percent-encode VALUE for use inside a URI.
+  pem-normalize                Print the PEM on stdin with its line breaks restored.
 """
 
 import json
@@ -214,6 +215,33 @@ def dotenv_line(name: str, value: str) -> str:
     return f'{name}="{escaped}"'
 
 
+PEM_BLOCK_RE = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----", re.S)
+
+
+def normalize_pem(value: str) -> str:
+    """Restore a PEM whose line breaks were lost in a single-line field.
+
+    Pasting a certificate into a one-line input (a 1Password Environment, a CI variable)
+    turns its newlines into spaces or a literal "\\n", and kamal-proxy then finds no PEM data.
+    Each block is rebuilt as header, base64 in 64-character lines, footer. A value with no
+    PEM block is returned unchanged, for the caller's own check to refuse. So is anything this
+    can't rebuild faithfully: a block with header lines (legacy encrypted keys: Proc-Type,
+    DEK-Info) or a BEGIN without its END (a chain cut short), rather than dropping part of it.
+    """
+    text = value.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\r", "")
+    blocks = PEM_BLOCK_RE.findall(text)
+    if not blocks or text.count("-----BEGIN ") != len(blocks) or any(":" in body for _, body in blocks):
+        return value
+    out = []
+    for label, body in blocks:
+        b64 = re.sub(r"\s+", "", body)
+        out.append(f"-----BEGIN {label}-----")
+        out.extend(b64[i:i + 64] for i in range(0, len(b64), 64))
+        out.append(f"-----END {label}-----")
+    return "\n".join(out)
+
+
+
 def cmd_dotenv(names) -> int:
     for name in names:
         print(dotenv_line(name, os.environ.get(name, "")))
@@ -272,6 +300,9 @@ def main(argv) -> int:
         return cmd_dotenv(args)
     if cmd == "leak-check" and args:
         return cmd_leak_check(args[0], args[1:])  # FILE SECRET... [-- CLEAR...]
+    if cmd == "pem-normalize" and not args:
+        print(normalize_pem(sys.stdin.read()))
+        return 0
     if cmd == "uri-encode" and len(args) == 1:
         print(urllib.parse.quote(args[0], safe=""))
         return 0

@@ -112,6 +112,14 @@ cp -R "$ROOT/bin" "$W/bin"
 cp -R "$ROOT/config/deploy" "$W/config/deploy"
 cp "$ROOT/apps/api/config/deploy.yml.template" "$W/apps/api/config/"
 cp "$ROOT/apps/web/config/deploy.yml.template" "$W/apps/web/config/"
+# Real throwaway certificates: the deploy parses each with openssl and checks key and certificate match.
+command -v openssl >/dev/null 2>&1 || fail "openssl is needed to make test certificates"
+make_pem_pair() {
+    openssl req -x509 -newkey rsa:2048 -nodes -subj "/CN=$1.test" -days 1 \
+        -keyout "$TMP/$1.key" -out "$TMP/$1.crt" >/dev/null 2>&1 || fail "openssl couldn't make a test certificate"
+}
+make_pem_pair origin; make_pem_pair other
+CERT_MARK="$(sed -n 3p "$TMP/origin.crt")"; OTHER_KEY_MARK="$(sed -n 3p "$TMP/other.key")"
 cat > "$W/.env.ci" <<'EOF'
 FRONTEND_DOMAIN=example.test
 API_DOMAIN=api.example.test
@@ -130,12 +138,8 @@ cp "$W/.env.ci" "$W/.env.${TEST_BRAND}.ci"
 cat >> "$W/.env.${TEST_BRAND}.ci" <<EOF
 SSL_MODE=cloudflare_origin
 WILDCARD_SUBDOMAINS=true
-CLOUDFLARE_CERTIFICATE_PEM="-----BEGIN CERTIFICATE-----
-certbody
------END CERTIFICATE-----"
-CLOUDFLARE_PRIVATE_KEY_PEM="-----BEGIN PRIVATE KEY-----
-keybody
------END PRIVATE KEY-----"
+CLOUDFLARE_CERTIFICATE_PEM="$(cat "$TMP/origin.crt")"
+CLOUDFLARE_PRIVATE_KEY_PEM="$(cat "$TMP/origin.key")"
 API_WEB_HOSTS=app1.example.test,app2.example.test
 $(for r in $(. "$W/config/deploy/project.env" 2>/dev/null; echo "${API_WORKER_ROLES:-}"); do echo "API_$(echo "$r" | tr '[:lower:]-' '[:upper:]_')_HOSTS=worker.example.test"; done)
 API_POSTGRES_HOST=db.example.test
@@ -181,9 +185,50 @@ grep -q '"5432:5432"' "$API_YML" || fail "multi-server postgres bind"
 grep -q '@db.example.test:5432/' "$API_SEC" || fail "multi-server DATABASE_URL host"
 grep -q 'certificate_pem: CLOUDFLARE_CERTIFICATE_PEM' "$WEB_YML" || fail "cloudflare ssl block"
 grep -q '"\*.example.test"' "$WEB_YML" || fail "wildcard proxy host"
-grep -q 'certbody' "$API_SEC" || fail "PEM in secrets"
-grep -q 'certbody' "$API_YML" "$WEB_YML" && fail "PEM leaked into YAML"
+grep -qF -- "$CERT_MARK" "$API_SEC" || fail "PEM in secrets"
+grep -qF -- "$CERT_MARK" "$API_YML" "$WEB_YML" && fail "PEM leaked into YAML"
 pass "generate multi-server + brand: host lists, public binds, wildcard, PEMs only in secrets"
+
+# PEMs pasted into a single-line field lose their line breaks (spaces, or literal \n), which
+# kamal-proxy can't parse ("failed to find any PEM data"). The deploy restores them, and refuses
+# a certificate or key openssl can't read, a key that isn't the certificate's, or an encrypted key.
+pem_value() {  # the value of NAME in a generated secrets file (dotenv-quoted)
+    python3 -c 'import re,sys; t=open(sys.argv[1]).read(); m=re.search("^"+sys.argv[2]+"=\"(.*?)\"$",t,re.M|re.S) or re.search("^"+sys.argv[2]+"=\x27(.*?)\x27$",t,re.M); print(m.group(1) if m else "")' "$1" "$2"
+}
+grep -vE '^CLOUDFLARE_(CERTIFICATE|PRIVATE_KEY)_PEM=|^-----|^[A-Za-z0-9+/=]+$' "$W/.env.${TEST_BRAND}.ci" > "$W/.env.${TEST_BRAND}.ci.flat"
+{
+    printf 'CLOUDFLARE_CERTIFICATE_PEM="%s"\n' "$(tr '\n' ' ' < "$TMP/origin.crt")"
+    printf 'CLOUDFLARE_PRIVATE_KEY_PEM=%s\n' "$(sed 's/$/\\n/' "$TMP/origin.key" | tr -d '\n')"
+} >> "$W/.env.${TEST_BRAND}.ci.flat"
+NO_COLOR=1 "$W/bin/kamal_deploy" generate ci --env-file "$W/.env.${TEST_BRAND}.ci.flat" > "$TMP/genflat.log" 2>&1 || { cat "$TMP/genflat.log"; fail "generate with flattened PEMs"; }
+[ "$(pem_value "$API_SEC" CLOUDFLARE_CERTIFICATE_PEM)" = "$(cat "$TMP/origin.crt")" ] || fail "the certificate wasn't restored to its lines"
+[ "$(pem_value "$API_SEC" CLOUDFLARE_PRIVATE_KEY_PEM)" = "$(cat "$TMP/origin.key")" ] || fail "the key (literal \\n) wasn't restored to its lines"
+grep -vE '^CLOUDFLARE_PRIVATE_KEY_PEM=' "$W/.env.${TEST_BRAND}.ci.flat" > "$W/.env.${TEST_BRAND}.ci.mismatch"
+printf 'CLOUDFLARE_PRIVATE_KEY_PEM="%s"\n' "$(cat "$TMP/other.key")" >> "$W/.env.${TEST_BRAND}.ci.mismatch"
+NO_COLOR=1 "$W/bin/kamal_deploy" generate ci --env-file "$W/.env.${TEST_BRAND}.ci.mismatch" > "$TMP/genmis.log" 2>&1 && fail "a key that isn't the certificate's must be refused"
+grep -q "doesn't match" "$TMP/genmis.log" || { cat "$TMP/genmis.log"; fail "mismatch message"; }
+grep -qF -- "$OTHER_KEY_MARK" "$TMP/genmis.log" && fail "a refusal printed key material"
+grep -vE '^CLOUDFLARE_CERTIFICATE_PEM=' "$W/.env.${TEST_BRAND}.ci.flat" > "$W/.env.${TEST_BRAND}.ci.badcert"
+printf 'CLOUDFLARE_CERTIFICATE_PEM="-----BEGIN CERTIFICATE----- bm90IGEgY2VydA== -----END CERTIFICATE-----"\n' >> "$W/.env.${TEST_BRAND}.ci.badcert"
+NO_COLOR=1 "$W/bin/kamal_deploy" generate ci --env-file "$W/.env.${TEST_BRAND}.ci.badcert" > "$TMP/genbad.log" 2>&1 && fail "an unreadable certificate must be refused"
+grep -q 'CLOUDFLARE_CERTIFICATE_PEM' "$TMP/genbad.log" || { cat "$TMP/genbad.log"; fail "unreadable certificate message"; }
+openssl pkey -in "$TMP/origin.key" -aes256 -passout pass:test-only -out "$TMP/origin.enc.key" 2>/dev/null || fail "openssl couldn't encrypt the test key"
+grep -vE '^CLOUDFLARE_PRIVATE_KEY_PEM=' "$W/.env.${TEST_BRAND}.ci.flat" > "$W/.env.${TEST_BRAND}.ci.enc"
+printf 'CLOUDFLARE_PRIVATE_KEY_PEM="%s"\n' "$(cat "$TMP/origin.enc.key")" >> "$W/.env.${TEST_BRAND}.ci.enc"
+NO_COLOR=1 "$W/bin/kamal_deploy" generate ci --env-file "$W/.env.${TEST_BRAND}.ci.enc" < /dev/null > "$TMP/genenc.log" 2>&1 && fail "an encrypted key must be refused"
+grep -q 'is encrypted' "$TMP/genenc.log" || { cat "$TMP/genenc.log"; fail "encrypted key message"; }
+# What the normalizer can't rebuild faithfully it leaves alone, for the openssl check to refuse.
+cat > "$TMP/pem_cases.py" <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("h", sys.argv[1]); h = importlib.util.module_from_spec(spec); spec.loader.exec_module(h)
+cut = "-----BEGIN CERTIFICATE----- QUJD -----END CERTIFICATE----- -----BEGIN CERTIFICATE----- REVG"
+label = "RSA PRIVATE " + "KEY"  # split so secret scanners don't read the sample as a key
+legacy = f"-----BEGIN {label}----- Proc-Type: 4,ENCRYPTED DEK-Info: AES-128-CBC,00 QUJD -----END {label}-----"
+assert h.normalize_pem(cut) == cut, "a chain cut short was rebuilt"
+assert h.normalize_pem(legacy) == legacy, "header lines were merged into the base64"
+PYEOF
+python3 "$TMP/pem_cases.py" "$ROOT/bin/lib/deploy_helpers.py" || fail "the normalizer rebuilt a PEM it can't rebuild faithfully"
+pass "generate: PEMs flattened to one line are restored; an unreadable, mismatched or encrypted key is refused"
 
 NO_COLOR=1 "$W/bin/kamal_deploy" generate ci >/dev/null 2>&1 && fail "single brandless env without --server or host lists must fail"
 pass "refuses to guess a target without --server"

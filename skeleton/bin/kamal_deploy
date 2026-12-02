@@ -230,6 +230,14 @@ load_deploy_env() {
     fi
     export CLOUDFLARE_CERTIFICATE_PEM="${CLOUDFLARE_CERTIFICATE_PEM:-}"
     export CLOUDFLARE_PRIVATE_KEY_PEM="${CLOUDFLARE_PRIVATE_KEY_PEM:-}"
+    # A PEM pasted into a single-line field (a 1Password Environment) loses its line breaks to
+    # spaces or a literal \n, and kamal-proxy then finds "no PEM data". Restore them.
+    local pem_var pem_value
+    for pem_var in CLOUDFLARE_CERTIFICATE_PEM CLOUDFLARE_PRIVATE_KEY_PEM; do
+        [ -n "${!pem_var:-}" ] || continue
+        pem_value="$(printf '%s' "${!pem_var}" | py_helper pem-normalize)" || die "couldn't read ${pem_var}"
+        export "${pem_var}=${pem_value}"
+    done
 
     # Never invent a master key: a random one cannot decrypt config/credentials.yml.enc.
     if [ -z "${RAILS_MASTER_KEY:-}" ] && [ -f "${REPO_ROOT}/apps/api/config/master.key" ]; then
@@ -309,6 +317,7 @@ validate_config() {
         [ -z "${RAILS_MASTER_KEY:-}" ] && echo "   RAILS_MASTER_KEY: set it in the env file or keep apps/api/config/master.key locally." >&2
         exit 1
     fi
+    [ "$SSL_MODE" = cloudflare_origin ] && check_pem_pair CLOUDFLARE_CERTIFICATE_PEM CLOUDFLARE_PRIVATE_KEY_PEM
     # Secret-looking names declared as clear text end up in generated YAML and `docker inspect`.
     for var in "${MANIFEST_API_CLEAR[@]}" "${MANIFEST_WEB_CLEAR[@]}" "${MANIFEST_WEB_PUBLIC[@]}"; do
         case "$var" in
@@ -317,6 +326,21 @@ validate_config() {
         esac
     done
     return 0
+}
+
+check_pem_pair() {
+    local cert_var="$1" key_var="$2" cert_pub key_pub
+    require_cmd openssl "Install OpenSSL to check the origin certificate."
+    # kamal-proxy can't use an encrypted key, and openssl would prompt for its passphrase.
+    if printf '%s' "${!key_var}" | grep -q 'ENCRYPTED'; then
+        die "${key_var} is encrypted: use the unencrypted private key Cloudflare gives with the origin certificate"
+    fi
+    cert_pub="$(printf '%s\n' "${!cert_var}" | openssl x509 -noout -pubkey 2>/dev/null)" \
+        || die "${cert_var} isn't a certificate openssl can read: paste the whole PEM, its BEGIN and END lines included"
+    key_pub="$(printf '%s\n' "${!key_var}" | openssl pkey -pubout -passin pass: 2>/dev/null)" \
+        || die "${key_var} isn't a private key openssl can read: paste the whole PEM, its BEGIN and END lines included"
+    [ "$cert_pub" = "$key_pub" ] \
+        || die "${key_var} doesn't match ${cert_var}: both must come from the same Cloudflare origin certificate (in a chain, the server's certificate goes first)"
 }
 
 prepare() {
