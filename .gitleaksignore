@@ -1,0 +1,6 @@
+# Fake fixtures in the skeleton's deploy-script tests, in the initial commit only (a dummy
+# PEM body "line1" and a 0123456789abcdef placeholder master key). Reviewed 2026-12-02. Later
+# commits replaced them with values gitleaks doesn't flag, so generated projects need no ignore.
+# Fingerprints are pinned to that commit, so real secrets elsewhere are still reported.
+babebb388636502cf9209e0d5506556551752509:skeleton/bin/test_deploy_scripts:private-key:33
+babebb388636502cf9209e0d5506556551752509:skeleton/bin/test_deploy_scripts:generic-api-key:121

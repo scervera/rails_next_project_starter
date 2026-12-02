@@ -30,9 +30,9 @@ cat > "$TMP/fixture.env" <<'EOF'
 PLAIN=hello
 WITH_COMMENT=value # trailing comment
 DOLLAR='pa$$word'
-QUOTED_PEM="-----BEGIN PRIVATE KEY-----
+QUOTED_PEM="-----BEGIN TEST BLOCK-----
 line1
------END PRIVATE KEY-----"
+-----END TEST BLOCK-----"
 BARE_PEM=-----BEGIN CERTIFICATE-----
 abc
 -----END CERTIFICATE-----
@@ -45,7 +45,7 @@ python3 "$PY" parse-env "$TMP/fixture.env" "$TMP/out.sh" >/dev/null || fail "par
     [ "$PLAIN" = hello ] || fail "PLAIN=$PLAIN"
     [ "$WITH_COMMENT" = value ] || fail "inline comment: [$WITH_COMMENT]"
     [ "$DOLLAR" = 'pa$$word' ] || fail "dollar: [$DOLLAR]"
-    [ "$QUOTED_PEM" = $'-----BEGIN PRIVATE KEY-----\nline1\n-----END PRIVATE KEY-----' ] || fail "quoted PEM: [$QUOTED_PEM]"
+    [ "$QUOTED_PEM" = $'-----BEGIN TEST BLOCK-----\nline1\n-----END TEST BLOCK-----' ] || fail "quoted PEM: [$QUOTED_PEM]"
     [ "$BARE_PEM" = $'-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----' ] || fail "bare PEM: [$BARE_PEM]"
     [ "$EXPORTED" = yes ] || fail "export prefix"
 )
@@ -118,7 +118,7 @@ API_DOMAIN=api.example.test
 REGISTRY_NAMESPACE=acme
 KAMAL_REGISTRY_TOKEN=registry-token-value-123
 POSTGRES_PASSWORD=p@ss$word/with:special
-RAILS_MASTER_KEY=0123456789abcdef0123456789abcdef
+RAILS_MASTER_KEY=00000000000000000000000000000000
 JWT_SECRET_KEY=jwt-secret-value-should-not-leak
 SMTP_USERNAME=mailer@example.test
 SMTP_FROM=mailer@example.test
