@@ -651,7 +651,16 @@ with_temp_docker_config() {
     mkdir -p "$tmp_cfg/cli-plugins"
     [ -d "$HOME/.docker/cli-plugins" ] && cp -a "$HOME/.docker/cli-plugins/." "$tmp_cfg/cli-plugins/" 2>/dev/null
     [ -d "$HOME/.docker/buildx" ] && cp -a "$HOME/.docker/buildx" "$tmp_cfg/" 2>/dev/null
-    echo '{}' > "$tmp_cfg/config.json"
+    # Builders name their endpoint by context (Docker Desktop: `desktop-linux`), so the contexts
+    # and the current one come too, or buildx can't resolve them ("unable to parse docker host").
+    [ -d "$HOME/.docker/contexts" ] && cp -a "$HOME/.docker/contexts" "$tmp_cfg/" 2>/dev/null
+    local current_context=""
+    [ -f "$HOME/.docker/config.json" ] && current_context="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("currentContext",""))' "$HOME/.docker/config.json" 2>/dev/null || true)"
+    if [[ "$current_context" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+        printf '{"currentContext":"%s"}\n' "$current_context" > "$tmp_cfg/config.json"
+    else
+        echo '{}' > "$tmp_cfg/config.json"
+    fi
     ( export DOCKER_CONFIG="$tmp_cfg"; "$@" ) || rc=$?
     rm -rf "$tmp_cfg"
     return $rc

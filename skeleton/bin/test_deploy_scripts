@@ -157,7 +157,7 @@ grep -q 'registry-token-value-123' "$API_YML" "$WEB_YML" && fail "registry token
 grep -q "^DATABASE_URL='postgresql://postgres:p%40ss%24word%2Fwith%3Aspecial@api-postgres:5432/" "$API_SEC" || { cat "$API_SEC"; fail "DATABASE_URL encoding/quoting"; }
 grep -q "^POSTGRES_PASSWORD='p@ss\$word/with:special'" "$API_SEC" || fail "POSTGRES_PASSWORD quoting"
 grep -q "^KAMAL_REGISTRY_PASSWORD='registry-token-value-123'" "$WEB_SEC" || fail "web registry secret"
-[ "$(stat -f %Lp "$API_SEC" 2>/dev/null || stat -c %a "$API_SEC")" = 600 ] || fail "secrets file mode"
+[ "$(stat -c %a "$API_SEC" 2>/dev/null || stat -f %Lp "$API_SEC")" = 600 ] || fail "secrets file mode"
 grep -q 'ssl: true' "$API_YML" || fail "letsencrypt ssl block"
 grep -q '127.0.0.1:5432:5432' "$API_YML" || fail "single-server postgres must bind loopback"
 grep -q 'NEXT_PUBLIC_API_URL: "https://api.example.test"' "$WEB_YML" || fail "web build arg default"
@@ -187,6 +187,17 @@ pass "generate multi-server + brand: host lists, public binds, wildcard, PEMs on
 
 NO_COLOR=1 "$W/bin/kamal_deploy" generate ci >/dev/null 2>&1 && fail "single brandless env without --server or host lists must fail"
 pass "refuses to guess a target without --server"
+
+FAKE_HOME="$TMP/fake-home"
+mkdir -p "$FAKE_HOME/.docker/contexts/meta/abc" "$FAKE_HOME/.docker/buildx/instances"
+echo '{"Name":"desktop-linux"}' > "$FAKE_HOME/.docker/contexts/meta/abc/meta.json"
+echo '{"currentContext":"desktop-linux","auths":{"ghcr.io":{"auth":"c2VjcmV0"}}}' > "$FAKE_HOME/.docker/config.json"
+( eval "$(sed -n '/^with_temp_docker_config()/,/^}/p' "$ROOT/bin/kamal_deploy")"
+  HOME="$FAKE_HOME" with_temp_docker_config sh -c 'cat "$DOCKER_CONFIG/config.json"; cat "$DOCKER_CONFIG/contexts/meta/abc/meta.json"' ) > "$TMP/tmpcfg.log" 2>&1 || true
+grep -q '"currentContext":"desktop-linux"' "$TMP/tmpcfg.log" || { cat "$TMP/tmpcfg.log"; fail "temporary Docker config lost the current context"; }
+grep -q '"Name":"desktop-linux"' "$TMP/tmpcfg.log" || { cat "$TMP/tmpcfg.log"; fail "temporary Docker config lost the contexts (buildx can't resolve desktop-linux)"; }
+grep -q 'auths\|c2VjcmV0' "$TMP/tmpcfg.log" && fail "temporary Docker config carried stored registry credentials"
+pass "temporary Docker config keeps contexts and the current context, never stored credentials"
 
 if command -v kamal >/dev/null 2>&1; then
     ( cd "$W" && git init -q && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init ) || true
